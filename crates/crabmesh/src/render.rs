@@ -3,9 +3,36 @@
 //! The camera follows model-viewer's conventions (orbit, 30° field of view, automatic framing), so the
 //! same orbit string gives the same view.
 
-use crate::{Material, Model, Result, err};
+use std::borrow::Cow;
+use std::sync::OnceLock;
 
-type V3 = [f32; 3];
+use crate::surface::{self, Edge};
+use crate::{Error, Material, Model, Result, err, model::srgb_to_linear};
+
+pub(crate) type V3 = [f32; 3];
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Style {
+    #[default]
+    Solid,
+    /// Solid, with lines along corners and open borders.
+    Edges,
+    /// Solid, with every triangle outlined.
+    Mesh,
+}
+
+impl std::str::FromStr for Style {
+    type Err = Error;
+
+    fn from_str(name: &str) -> Result<Self> {
+        match name {
+            "solid" => Ok(Self::Solid),
+            "edges" => Ok(Self::Edges),
+            "mesh" => Ok(Self::Mesh),
+            _ => err(format!("unknown style '{name}': expected solid, edges or mesh")),
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderOptions {
@@ -18,17 +45,46 @@ pub struct RenderOptions {
     /// 1 frames the whole model; smaller moves closer.
     pub distance: f32,
     pub shadow: bool,
+    pub style: Style,
+    /// Linear RGB for what has no colour of its own, such as an STL.
+    pub color: Option<[f32; 3]>,
+    /// Shade curved surfaces as curved, where the file gives no normals. Corners stay sharp.
+    pub smooth: bool,
     /// Samples per pixel along each axis.
     pub supersample: u32,
 }
 
 impl Default for RenderOptions {
     fn default() -> Self {
-        Self { width: 800, height: 600, theta: 0.0, phi: 75.0, distance: 1.05, shadow: true, supersample: 3 }
+        Self {
+            width: 800,
+            height: 600,
+            theta: 0.0,
+            phi: 75.0,
+            distance: 1.05,
+            shadow: true,
+            style: Style::Solid,
+            color: None,
+            smooth: false,
+            supersample: 3,
+        }
     }
 }
 
 impl RenderOptions {
+    /// Set the colour from CSS notation: `#e2562c` or `#fff`.
+    pub fn with_color(mut self, hex: &str) -> Result<Self> {
+        let digits = hex.strip_prefix('#').unwrap_or(hex);
+        let value = u32::from_str_radix(digits, 16).ok().filter(|_| digits.bytes().all(|b| b.is_ascii_hexdigit()));
+        let rgb = match (value, digits.len()) {
+            (Some(v), 6) => [v >> 16, v >> 8 & 0xFF, v & 0xFF],
+            (Some(v), 3) => [v >> 8, v >> 4 & 0xF, v & 0xF].map(|c| c * 17),
+            _ => return err(format!("unreadable colour '{hex}': expected e.g. '#e2562c'")),
+        };
+        self.color = Some(rgb.map(|c| srgb_to_linear(c as f32 / 255.0)));
+        Ok(self)
+    }
+
     /// Read a model-viewer orbit, e.g. `30deg 70deg auto` or `0.5rad 70deg 120%`.
     pub fn with_orbit(mut self, orbit: &str) -> Result<Self> {
         let bad = || crate::Error(format!("unreadable camera orbit '{orbit}': expected e.g. '30deg 70deg auto'"));
@@ -55,71 +111,192 @@ const FOV_DEGREES: f32 = 30.0;
 const EMPTY: u32 = u32::MAX;
 
 pub fn render_png(model: &Model, options: &RenderOptions) -> Result<Vec<u8>> {
-    let pixels = render_rgba(model, options)?;
-    let mut out = Vec::new();
-    let mut encoder = png::Encoder::new(&mut out, options.width, options.height);
-    encoder.set_color(png::ColorType::Rgba);
-    encoder.set_depth(png::BitDepth::Eight);
-    encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
-    encoder
-        .write_header()
-        .and_then(|mut w| w.write_image_data(&pixels))
-        .map_err(|e| crate::Error(format!("could not encode the PNG: {e}")))?;
-    Ok(out)
+    Renderer::new(model).png(options)
 }
 
 /// Straight-alpha sRGB, four bytes per pixel.
-pub fn render_rgba(model: &Model, o: &RenderOptions) -> Result<Vec<u8>> {
-    if !(1..=4096).contains(&o.width) || !(1..=4096).contains(&o.height) || !(1..=4).contains(&o.supersample) {
-        return err("image size must be 1 to 4096 pixels, with 1 to 4 samples per axis");
-    }
-    if model.triangle_count() == 0 {
-        return err("the model contains no triangles");
-    }
-    let camera = Camera::new(model, o);
-    let samples = o.supersample as usize;
-    let (w, h) = (o.width as usize * samples, o.height as usize * samples);
-    let visible = rasterize(model, &camera, w, h);
-    let shadow = o.shadow.then(|| Shadow::new(model, camera.radius));
+pub fn render_rgba(model: &Model, options: &RenderOptions) -> Result<Vec<u8>> {
+    Renderer::new(model).rgba(options)
+}
 
-    let display = Display::new();
-    let count = (samples * samples) as f32;
-    let mut out = Vec::with_capacity((o.width * o.height * 4) as usize);
-    for y in 0..o.height as usize {
-        for x in 0..o.width as usize {
-            // Coverage is per sample, but light is worked out once per triangle in the pixel, as graphics
-            // cards do. It barely changes within a pixel, and it is the expensive part.
-            let mut lit: (u32, V3, f32) = (EMPTY, [0.0; 3], 0.0);
-            // Premultiplied sum, in display space like a browser's own antialiasing.
-            let mut sum = [0f32; 4];
-            for sy in y * samples..(y + 1) * samples {
-                for sx in x * samples..(x + 1) * samples {
-                    let hit = visible[sy * w + sx].1;
-                    if hit == EMPTY {
-                        continue;
-                    }
-                    if hit != lit.0 {
-                        let ray = camera.ray(sx as f32 + 0.5, sy as f32 + 0.5);
-                        let (rgb, alpha) = shade(model, hit, &camera, ray, &display);
-                        lit = (hit, rgb, alpha);
-                    }
-                    for i in 0..3 {
-                        sum[i] += lit.1[i] * lit.2;
-                    }
-                    sum[3] += lit.2;
-                }
-            }
-            // The blurred shadow is even smoother: once per pixel, and only where something lets it through.
-            if let Some(shadow) = shadow.as_ref().filter(|_| sum[3] < count) {
-                let middle = |v: usize| (v * samples) as f32 + samples as f32 / 2.0;
-                sum[3] += (count - sum[3]) * shadow.at(&camera, camera.ray(middle(x), middle(y)));
-            }
-            let scale = if sum[3] > 0.0 { 255.0 / sum[3] } else { 0.0 };
-            out.extend([sum[0], sum[1], sum[2]].map(|c| (c * scale + 0.5) as u8));
-            out.push((sum[3] / count * 255.0 + 0.5) as u8);
-        }
+/// Draws one model many times. What doesn't depend on the camera is worked out once, when first needed.
+pub struct Renderer<'m> {
+    model: Cow<'m, Model>,
+    shadow: OnceLock<Shadow>,
+    edges: OnceLock<Vec<Edge>>,
+    normals: OnceLock<Vec<[V3; 3]>>,
+}
+
+impl Renderer<'static> {
+    pub fn owned(model: Model) -> Self {
+        Self::with(Cow::Owned(model))
     }
-    Ok(out)
+}
+
+impl<'m> Renderer<'m> {
+    pub fn new(model: &'m Model) -> Self {
+        Self::with(Cow::Borrowed(model))
+    }
+
+    fn with(model: Cow<'m, Model>) -> Self {
+        Self { model, shadow: OnceLock::new(), edges: OnceLock::new(), normals: OnceLock::new() }
+    }
+
+    pub fn model(&self) -> &Model {
+        &self.model
+    }
+
+    pub fn png(&self, options: &RenderOptions) -> Result<Vec<u8>> {
+        let pixels = self.rgba(options)?;
+        let mut out = Vec::new();
+        let mut encoder = png::Encoder::new(&mut out, options.width, options.height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+        encoder
+            .write_header()
+            .and_then(|mut w| w.write_image_data(&pixels))
+            .map_err(|e| Error(format!("could not encode the PNG: {e}")))?;
+        Ok(out)
+    }
+
+    /// Straight-alpha sRGB, four bytes per pixel.
+    pub fn rgba(&self, o: &RenderOptions) -> Result<Vec<u8>> {
+        let model = &*self.model;
+        if !(1..=4096).contains(&o.width) || !(1..=4096).contains(&o.height) || !(1..=4).contains(&o.supersample) {
+            return err("image size must be 1 to 4096 pixels, with 1 to 4 samples per axis");
+        }
+        if model.triangle_count() == 0 {
+            return err("the model contains no triangles");
+        }
+        let camera = Camera::new(model, o);
+        let samples = o.supersample as usize;
+        let (w, h) = (o.width as usize * samples, o.height as usize * samples);
+        let visible = rasterize(model, &camera, w, h);
+        let shadow = o.shadow.then(|| self.shadow.get_or_init(|| Shadow::new(model, camera.radius)));
+        let paint = Paint {
+            model,
+            camera: &camera,
+            materials: model.materials.iter().map(|m| tint(m, o.color)).collect(),
+            normals: o.smooth.then(|| &self.normals.get_or_init(|| surface::smooth_normals(model))[..]),
+            display: Display::new(),
+        };
+        let lines = (o.style != Style::Solid).then(|| {
+            let edges = self.edges.get_or_init(|| surface::edges(model));
+            Lines::new(edges, o, &camera, &visible, w, h, &paint.materials)
+        });
+
+        let count = (samples * samples) as f32;
+        let mut out = Vec::with_capacity((o.width * o.height * 4) as usize);
+        for y in 0..o.height as usize {
+            for x in 0..o.width as usize {
+                // Coverage is per sample, but light is worked out once per triangle in the pixel, as graphics
+                // cards do. It barely changes within a pixel, and it is the expensive part.
+                let mut lit: (u32, V3, f32) = (EMPTY, [0.0; 3], 0.0);
+                // Premultiplied sum, in display space like a browser's own antialiasing.
+                let mut sum = [0f32; 4];
+                for sy in y * samples..(y + 1) * samples {
+                    for sx in x * samples..(x + 1) * samples {
+                        let hit = visible[sy * w + sx].1;
+                        if hit != lit.0 {
+                            lit = (EMPTY, [0.0; 3], 0.0);
+                            if hit != EMPTY {
+                                let (rgb, alpha) = paint.shade(hit, camera.ray(sx as f32 + 0.5, sy as f32 + 0.5));
+                                lit = (hit, rgb, alpha);
+                            }
+                        }
+                        let (mut rgb, mut alpha) = (scale(lit.1, lit.2), lit.2);
+                        if let Some(lines) = lines.as_ref().filter(|l| l.mask[sy * w + sx]) {
+                            rgb = add(scale(rgb, 1.0 - lines.opacity), scale(lines.color, lines.opacity));
+                            alpha += (1.0 - alpha) * lines.opacity;
+                        }
+                        for i in 0..3 {
+                            sum[i] += rgb[i];
+                        }
+                        sum[3] += alpha;
+                    }
+                }
+                // The blurred shadow is even smoother: once per pixel, and only where something lets it through.
+                if let Some(shadow) = shadow.filter(|_| sum[3] < count) {
+                    let middle = |v: usize| (v * samples) as f32 + samples as f32 / 2.0;
+                    sum[3] += (count - sum[3]) * shadow.at(&camera, camera.ray(middle(x), middle(y)));
+                }
+                let scale = if sum[3] > 0.0 { 255.0 / sum[3] } else { 0.0 };
+                out.extend([sum[0], sum[1], sum[2]].map(|c| (c * scale + 0.5) as u8));
+                out.push((sum[3] / count * 255.0 + 0.5) as u8);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Only plain white without a name is up for colouring: that is how a file without materials arrives.
+fn tint(material: &Material, color: Option<V3>) -> Material {
+    let mut material = material.clone();
+    if let Some([r, g, b]) = color.filter(|_| material.name.is_empty() && material.color == [1.0; 4]) {
+        material.color = [r, g, b, 1.0];
+    }
+    material
+}
+
+/// The samples that a line covers.
+struct Lines {
+    mask: Vec<bool>,
+    color: V3,
+    opacity: f32,
+}
+
+impl Lines {
+    fn new(
+        edges: &[Edge],
+        o: &RenderOptions,
+        camera: &Camera,
+        visible: &[(f32, u32)],
+        w: usize,
+        h: usize,
+        materials: &[Material],
+    ) -> Self {
+        let drawn = || edges.iter().filter(|e| e.sharp || o.style == Style::Mesh);
+        // Lines keep their weight whatever the size of the picture.
+        let pixel = o.supersample as f32;
+        let weight = if o.style == Style::Mesh { 0.8 } else { 1.5 };
+        let half = (o.width.min(o.height) as f32 / 600.0 * weight).max(0.8) * pixel / 2.0;
+        // A line lies in the surface it belongs to, so bring it slightly closer or it would lose half its samples.
+        let lift = camera.radius * 0.004;
+
+        let mut mask = vec![false; w * h];
+        let (mut length, mut count) = (0f64, 0usize);
+        for edge in drawn() {
+            let [a, b] = edge.ends.map(|p| camera.project(p, lift));
+            let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+            let long = (dx * dx + dy * dy).sqrt();
+            length += long as f64;
+            count += 1;
+            // Out to the side by half the width, and as far past the ends, so that corners close.
+            let (ux, uy) = if long > 1e-3 { (dx / long * half, dy / long * half) } else { (half, 0.0) };
+            let corner = |p: V3, along: f32, side: f32| {
+                [p[0] + ux * along - uy * side, p[1] + uy * along + ux * side, p[2]]
+            };
+            let quad = [corner(a, -1.0, -1.0), corner(b, 1.0, -1.0), corner(b, 1.0, 1.0), corner(a, -1.0, 1.0)];
+            for t in [[quad[0], quad[1], quad[2]], [quad[0], quad[2], quad[3]]] {
+                fill(t, w, h, |x, y, bary| {
+                    let inv = t[0][2] * bary[0] + t[1][2] * bary[1] + t[2][2] * bary[2];
+                    if inv >= visible[y * w + x].0 {
+                        mask[y * w + x] = true;
+                    }
+                });
+            }
+        }
+
+        // Where triangles are only a few pixels wide, full lines would turn the model black.
+        let opacity = match o.style {
+            Style::Mesh => ((length / count.max(1) as f64) as f32 / pixel / 14.0).clamp(0.12, 0.75),
+            _ => 0.9,
+        };
+        let light = materials.iter().map(|m| m.color[0] * 0.2 + m.color[1] * 0.7 + m.color[2] * 0.1);
+        let dark_model = light.fold(0.0, f32::max) < 0.06;
+        Self { mask, color: if dark_model { [0.85; 3] } else { [0.10, 0.13, 0.12] }, opacity }
+    }
 }
 
 struct Camera {
@@ -163,11 +340,12 @@ impl Camera {
     }
 
     /// Screen x and y, and 1/depth, which interpolates linearly on screen.
-    fn project(&self, p: V3) -> V3 {
+    /// `lift` brings the depth closer by that much.
+    fn project(&self, p: V3, lift: f32) -> V3 {
         let d = sub(p, self.eye);
-        let inv = 1.0 / dot(d, self.forward);
-        let k = self.focal * inv;
-        [self.center[0] + dot(d, self.right) * k, self.center[1] - dot(d, self.up) * k, inv]
+        let depth = dot(d, self.forward);
+        let k = self.focal / depth;
+        [self.center[0] + dot(d, self.right) * k, self.center[1] - dot(d, self.up) * k, 1.0 / (depth - lift)]
     }
 
     fn ray(&self, x: f32, y: f32) -> V3 {
@@ -181,7 +359,7 @@ fn rasterize(model: &Model, camera: &Camera, w: usize, h: usize) -> Vec<(f32, u3
     let mut buffer = vec![(0f32, EMPTY); w * h];
     let mut id = 0;
     for part in &model.parts {
-        let screen: Vec<V3> = part.positions.iter().map(|p| camera.project(*p)).collect();
+        let screen: Vec<V3> = part.positions.iter().map(|p| camera.project(*p, 0.0)).collect();
         for t in part.indices.chunks_exact(3) {
             let [a, b, c] = [screen[t[0] as usize], screen[t[1] as usize], screen[t[2] as usize]];
             fill([a, b, c], w, h, |x, y, bary| {
@@ -235,39 +413,54 @@ fn fill(t: [V3; 3], w: usize, h: usize, mut visit: impl FnMut(usize, usize, V3))
     }
 }
 
-fn shade(model: &Model, mut triangle: u32, camera: &Camera, ray: V3, display: &Display) -> (V3, f32) {
-    let part = model
-        .parts
-        .iter()
-        .find(|p| {
-            let count = p.indices.len() as u32 / 3;
-            let found = triangle < count;
-            triangle -= if found { 0 } else { count };
-            found
-        })
-        .expect("ids come from the same parts");
-    let at = triangle as usize * 3;
-    let corners: [usize; 3] = std::array::from_fn(|i| part.indices[at + i] as usize);
-    let [a, b, c] = corners.map(|i| part.positions[i]);
-    let face = cross(sub(b, a), sub(c, a));
-    // Both sides are drawn: meshes with flipped triangles are common and shouldn't show holes.
-    let side = if dot(face, ray) > 0.0 { -1.0 } else { 1.0 };
-    let mut normal = scale(normalize(face), side);
-    if let Some(normals) = &part.normals {
-        // Where the ray meets the triangle's plane, as barycentrics.
-        let t = dot(sub(a, camera.eye), face) / dot(ray, face);
-        let hit = add(camera.eye, scale(ray, t));
-        let area = dot(face, face);
-        let u = dot(cross(sub(c, b), sub(hit, b)), face) / area;
-        let v = dot(cross(sub(a, c), sub(hit, c)), face) / area;
-        let [na, nb, nc] = corners.map(|i| normals[i]);
-        let smooth = add(add(scale(na, u), scale(nb, v)), scale(nc, 1.0 - u - v));
-        if dot(smooth, smooth) > 1e-6 {
-            normal = scale(normalize(smooth), side);
+/// Everything that decides the colour of a triangle.
+struct Paint<'a> {
+    model: &'a Model,
+    camera: &'a Camera,
+    materials: Vec<Material>,
+    /// For all triangles across parts, when shading smoothly.
+    normals: Option<&'a [[V3; 3]]>,
+    display: Display,
+}
+
+impl Paint<'_> {
+    fn shade(&self, id: u32, ray: V3) -> (V3, f32) {
+        let mut triangle = id;
+        let part = self
+            .model
+            .parts
+            .iter()
+            .find(|p| {
+                let count = p.indices.len() as u32 / 3;
+                let found = triangle < count;
+                triangle -= if found { 0 } else { count };
+                found
+            })
+            .expect("ids come from the same parts");
+        let at = triangle as usize * 3;
+        let corners: [usize; 3] = std::array::from_fn(|i| part.indices[at + i] as usize);
+        let [a, b, c] = corners.map(|i| part.positions[i]);
+        let face = cross(sub(b, a), sub(c, a));
+        // Both sides are drawn: meshes with flipped triangles are common and shouldn't show holes.
+        let side = if dot(face, ray) > 0.0 { -1.0 } else { 1.0 };
+        let mut normal = scale(normalize(face), side);
+        // The file's own normals know better than ours.
+        let given = part.normals.as_ref().map(|n| corners.map(|i| n[i]));
+        if let Some([na, nb, nc]) = given.or_else(|| self.normals.map(|n| n[id as usize])) {
+            // Where the ray meets the triangle's plane, as barycentrics.
+            let t = dot(sub(a, self.camera.eye), face) / dot(ray, face);
+            let hit = add(self.camera.eye, scale(ray, t));
+            let area = dot(face, face);
+            let u = dot(cross(sub(c, b), sub(hit, b)), face) / area;
+            let v = dot(cross(sub(a, c), sub(hit, c)), face) / area;
+            let smooth = add(add(scale(na, u), scale(nb, v)), scale(nc, 1.0 - u - v));
+            if dot(smooth, smooth) > 1e-6 {
+                normal = scale(normalize(smooth), side);
+            }
         }
+        let material = &self.materials[part.material];
+        (tone_map(light(material, normal, ray), &self.display), material.color[3])
     }
-    let material = &model.materials[part.material];
-    (tone_map(light(material, normal, ray), display), material.color[3])
 }
 
 /// A virtual photo studio, fixed in the world like model-viewer's: a bright ceiling, a grey floor and
@@ -414,22 +607,22 @@ fn smoothstep(a: f32, b: f32, v: f32) -> f32 {
     let t = ((v - a) / (b - a)).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
-fn add(a: V3, b: V3) -> V3 {
+pub(crate) fn add(a: V3, b: V3) -> V3 {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
-fn sub(a: V3, b: V3) -> V3 {
+pub(crate) fn sub(a: V3, b: V3) -> V3 {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
-fn scale(a: V3, k: f32) -> V3 {
+pub(crate) fn scale(a: V3, k: f32) -> V3 {
     a.map(|v| v * k)
 }
-fn dot(a: V3, b: V3) -> f32 {
+pub(crate) fn dot(a: V3, b: V3) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
-fn cross(a: V3, b: V3) -> V3 {
+pub(crate) fn cross(a: V3, b: V3) -> V3 {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
-fn normalize(a: V3) -> V3 {
+pub(crate) fn normalize(a: V3) -> V3 {
     let len = dot(a, a).sqrt();
     if len > 0.0 { scale(a, 1.0 / len) } else { a }
 }

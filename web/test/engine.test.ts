@@ -87,6 +87,21 @@ describe('Model', () => {
     model.free();
   });
 
+  test('changes its look, but not its GLB', () => {
+    const model = new Model(OBJ, 'part.obj', undefined, false, true);
+    const draw = () => model.toPixels(40, 30, '0deg 90deg auto', 1);
+    const [plain, glb] = [draw(), model.toGlb(true)];
+
+    model.setLook('edges', '#e2562c', true);
+    expect(draw()).not.toEqual(plain);
+    expect(model.toGlb(true)).toEqual(glb);
+
+    model.setLook('solid', undefined, false);
+    expect(draw()).toEqual(plain);
+    expect(() => model.setLook('fancy', undefined, false)).toThrow("unknown style 'fancy'");
+    model.free();
+  });
+
   test('refuses other formats', () => {
     expect(() => new Model(OBJ, 'part.step', undefined, false, true)).toThrow("unsupported format 'step'");
   });

@@ -1,6 +1,14 @@
+/** How the model is drawn. Only pictures change, not the GLB. */
+export interface Look {
+  style: string;
+  color: string;
+  smooth: boolean;
+}
+
 /** What the page asks of the worker. */
 export type Request =
   | { type: 'open'; job: number; name: string; file: Blob; mtl?: Blob; zUp: boolean; simplify: boolean }
+  | { type: 'look'; look: Look }
   | { type: 'draw'; width: number; height: number; orbit: string; samples: number }
   | { type: 'glb' }
   | { type: 'png'; width: number; height: number; orbit: string };

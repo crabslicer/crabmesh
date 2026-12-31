@@ -15,6 +15,9 @@ const fileInput = element<HTMLInputElement>('#file');
 const sampleSelect = element<HTMLSelectElement>('#sample');
 const upSelect = element<HTMLSelectElement>('#up');
 const simplifyInput = element<HTMLInputElement>('#simplify');
+const styleSelect = element<HTMLSelectElement>('#style');
+const colorInput = element<HTMLInputElement>('#color');
+const smoothInput = element<HTMLInputElement>('#smooth');
 const sizeSelect = element<HTMLSelectElement>('#picture-size');
 const downloadButton = element<HTMLButtonElement>('#download');
 const captureButton = element<HTMLButtonElement>('#capture');
@@ -41,6 +44,14 @@ function convert(): void {
 
   setState('busy', 'Converting…');
   send({ type: 'open', job: ++job, ...source, zUp: upSelect.value === 'z', simplify: simplifyInput.checked });
+}
+
+function showLook(): void {
+  send({
+    type: 'look',
+    look: { style: styleSelect.value, color: colorInput.value, smooth: smoothInput.checked },
+  });
+  view.draw();
 }
 
 function openFiles(files: File[]): void {
@@ -118,6 +129,9 @@ fileInput.addEventListener('change', () => {
 sampleSelect.addEventListener('change', openSample);
 upSelect.addEventListener('change', convert);
 simplifyInput.addEventListener('change', convert);
+styleSelect.addEventListener('change', showLook);
+colorInput.addEventListener('input', showLook);
+smoothInput.addEventListener('change', showLook);
 element('#reset').addEventListener('click', () => view.reset());
 downloadButton.addEventListener('click', () => send({ type: 'glb' }));
 captureButton.addEventListener('click', () => {
@@ -146,4 +160,6 @@ addEventListener('drop', (event) => {
   openFiles([...(event.dataTransfer?.files ?? [])]);
 });
 
+// The browser may have kept these from an earlier visit.
+showLook();
 openSample();

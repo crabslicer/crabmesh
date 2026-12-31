@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 
-use crate::{Material, Model, Part, Result, err, model::usable};
+use crate::{
+    Material, Model, Part, Result, err,
+    model::{srgb_to_linear, usable},
+};
 
 /// Geometry, normals and MTL base colours. Texture coordinates and texture images are ignored.
 pub fn parse(bytes: &[u8], mtl: Option<&[u8]>) -> Result<Model> {
@@ -184,8 +187,4 @@ fn parse_mtl(bytes: &[u8]) -> Vec<Material> {
         }
     }
     out
-}
-
-fn srgb_to_linear(c: f32) -> f32 {
-    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
 }

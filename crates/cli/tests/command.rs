@@ -70,6 +70,21 @@ fn converts_and_takes_a_picture() {
 }
 
 #[test]
+fn styles_change_the_picture() {
+    let picture = |look: &[&str]| {
+        let mut args = vec!["thumbnail", "-", "-", "--format", "stl", "--size", "80x60"];
+        args.extend(look);
+        let out = crabmesh(&args, TRIANGLE);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        out.stdout
+    };
+    let plain = picture(&[]);
+    assert!(plain == picture(&["--style", "solid"]));
+    assert!(plain != picture(&["--style", "edges"]));
+    assert!(plain != picture(&["--color", "#e2562c", "--smooth"]));
+}
+
+#[test]
 fn works_in_a_pipe() {
     let out = crabmesh(&["convert", "-", "-", "--format", "stl"], TRIANGLE);
     assert!(out.status.success());
@@ -101,6 +116,8 @@ fn bad_input_and_usage_exit_with_2() {
     assert_fails(&["convert", &good, "-", "--simplify", "2"], 2, "--simplify must be");
     assert_fails(&["thumbnail", &good, "-", "--size", "big"], 2, "--size must look like");
     assert_fails(&["thumbnail", &good, "-", "--size", "99999x1"], 2, "image size");
+    assert_fails(&["thumbnail", &good, "-", "--style", "fancy"], 2, "unknown style");
+    assert_fails(&["thumbnail", &good, "-", "--color", "red"], 2, "unreadable colour");
     assert_fails(&["thumbnail", &good, "-", "--orbit"], 2, "needs a value");
 }
 

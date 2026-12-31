@@ -1,6 +1,6 @@
 //! Materials, GLB files from elsewhere, simplification levels and the camera.
 
-use crabmesh::{Format, Model, RenderOptions, Simplify, glb, parse, render::render_rgba};
+use crabmesh::{Format, Model, RenderOptions, Renderer, Simplify, Style, glb, parse, render::render_rgba};
 use serde_json::{Value, json};
 
 /// A box of the given size with one corner at the origin, wound outwards.
@@ -196,5 +196,127 @@ fn picture_sizes_have_limits() {
     let m = obj(&cuboid([1.0; 3]));
     for (width, height, supersample) in [(0, 10, 1), (10, 0, 1), (4097, 10, 1), (10, 10, 0), (10, 10, 5)] {
         assert!(render_rgba(&m, &RenderOptions { width, height, supersample, ..Default::default() }).is_err());
+    }
+}
+
+/// Seen from straight ahead, so that the front face fills the middle.
+fn front(style: Style) -> RenderOptions {
+    RenderOptions { width: 120, height: 120, shadow: false, style, ..Default::default() }
+        .with_orbit("0deg 90deg auto")
+        .unwrap()
+}
+
+/// How many pixels are much darker than the lit front of a white box. Outlines are half outside, so see-through.
+fn dark(pixels: &[u8]) -> usize {
+    pixels.chunks(4).filter(|p| p[3] > 50 && p[0] < 110).count()
+}
+
+#[test]
+fn edges_outline_corners_and_mesh_outlines_triangles() {
+    let m = obj(&cuboid([1.0; 3]));
+    let draw = |style| render_rgba(&m, &front(style)).unwrap();
+    let diagonal = |pixels: &[u8]| {
+        // Halfway from the centre to each corner of the front: only its diagonal passes through two of them.
+        let near = |x: usize, y: usize| (x - 2..=x + 2).any(|x| pixels[(y * 120 + x) * 4] < 180);
+        [(45, 45), (75, 45), (45, 75), (75, 75)].into_iter().filter(|&(x, y)| near(x, y)).count()
+    };
+    let (solid, edges, mesh) = (draw(Style::Solid), draw(Style::Edges), draw(Style::Mesh));
+    assert_eq!((dark(&solid), diagonal(&solid)), (0, 0));
+    assert!(dark(&edges) > 100, "the outline is drawn");
+    assert_eq!(diagonal(&edges), 0, "a flat face has no lines across it");
+    assert_eq!(diagonal(&mesh), 2, "the mesh shows how the face is split");
+}
+
+#[test]
+fn open_borders_are_edges_and_curves_are_not() {
+    // Half a pipe of 24 flat strips, 7.5° apart, seen from outside.
+    let mut text = String::new();
+    for i in 0..=24 {
+        let (sin, cos) = (i as f32 / 24.0 * std::f32::consts::PI).sin_cos();
+        text += &format!("v {cos} -1 {sin}\nv {cos} 1 {sin}\n");
+    }
+    for i in 0..24 {
+        text += &format!("f {} {} {} {}\n", i * 2 + 1, i * 2 + 2, i * 2 + 4, i * 2 + 3);
+    }
+    let pipe = obj(&text);
+    let (solid, edges) =
+        (render_rgba(&pipe, &front(Style::Solid)).unwrap(), render_rgba(&pipe, &front(Style::Edges)).unwrap());
+    // How many pixels of a row the lines have changed.
+    let row = |y: usize| (y * 120..(y + 1) * 120).filter(|i| solid[i * 4..][..4] != edges[i * 4..][..4]).count();
+    assert_eq!(row(60), 0, "no lines between the strips; the straight sides are just out of sight");
+    assert!((0..120).any(|y| row(y) > 40), "the open end is outlined");
+}
+
+#[test]
+fn hidden_edges_stay_hidden() {
+    // A small box right behind a large one.
+    let small = cuboid([0.4; 3]).replace("f ", "g\nf ");
+    let large = obj(&cuboid([1.0; 3]));
+    let mut both = large.clone();
+    let mut behind = obj(&small).parts.remove(0);
+    behind.positions.iter_mut().for_each(|p| p[2] -= 0.9);
+    both.parts.push(behind);
+    let inner = |m: &Model| {
+        let pixels = render_rgba(m, &front(Style::Edges)).unwrap();
+        (50..70).map(|y| dark(&pixels[(y * 120 + 45) * 4..(y * 120 + 75) * 4])).sum::<usize>()
+    };
+    assert_eq!((inner(&large), inner(&both)), (0, 0));
+}
+
+#[test]
+fn colour_is_only_for_models_without_one() {
+    let red = |m: &Model| {
+        let pixels = render_rgba(m, &front(Style::Solid).with_color("#f00").unwrap()).unwrap();
+        let p = &pixels[(60 * 120 + 60) * 4..][..4];
+        p[0] > 100 && p[1] < 60
+    };
+    let text = cuboid([1.0; 3]);
+    assert!(red(&obj(&text)));
+    assert!(red(&parse(&glb::write(&obj(&text), true), Format::Glb, None).unwrap()), "also after converting");
+    let blue = parse(text.replacen("f ", "usemtl b\nf ", 1).as_bytes(), Format::Obj, Some(b"newmtl b\nKd 0 0 1\n"));
+    assert!(!red(&blue.unwrap()));
+
+    let o = RenderOptions::default();
+    assert_eq!(o.clone().with_color("e2562c").unwrap(), o.clone().with_color("#E2562C").unwrap());
+    for bad in ["", "#", "red", "#12345", "#+12345", "#gggggg"] {
+        assert!(o.clone().with_color(bad).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn smoothing_rounds_curves_and_keeps_corners() {
+    let distinct = |m: &Model, smooth, y: usize| {
+        let pixels = render_rgba(m, &RenderOptions { smooth, ..front(Style::Solid) }).unwrap();
+        let mut row: Vec<u8> = pixels[y * 480..(y + 1) * 480].chunks(4).filter(|p| p[3] == 255).map(|p| p[0]).collect();
+        row.dedup();
+        row.len()
+    };
+    // A standing prism with 12 sides, 30° apart: a coarse cylinder.
+    let mut text = String::new();
+    for i in 0..12 {
+        let (sin, cos) = (i as f32 / 12.0 * std::f32::consts::TAU).sin_cos();
+        text += &format!("v {cos} -1 {sin}\nv {cos} 1 {sin}\n");
+    }
+    for i in 0..12 {
+        let next = (i + 1) % 12;
+        text += &format!("f {} {} {} {}\n", i * 2 + 1, i * 2 + 2, next * 2 + 2, next * 2 + 1);
+    }
+    let pipe = obj(&text);
+    assert!(distinct(&pipe, true, 60) > distinct(&pipe, false, 60) * 2);
+
+    let cube = obj(&cuboid([1.0; 3]));
+    let draw = |smooth| render_rgba(&cube, &RenderOptions { smooth, ..front(Style::Solid) }).unwrap();
+    assert!(draw(true).iter().zip(draw(false)).all(|(a, b)| a.abs_diff(b) <= 1), "a box has nothing to round");
+}
+
+#[test]
+fn a_renderer_can_be_reused() {
+    let m = obj(&cuboid([1.0, 2.0, 3.0]));
+    let renderer = Renderer::owned(m.clone());
+    for style in [Style::Mesh, Style::Solid, Style::Edges, Style::Mesh] {
+        for smooth in [true, false] {
+            let options = RenderOptions { smooth, shadow: true, ..front(style) };
+            assert!(renderer.rgba(&options).unwrap() == render_rgba(&m, &options).unwrap(), "{style:?} {smooth}");
+        }
     }
 }

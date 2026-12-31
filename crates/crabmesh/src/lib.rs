@@ -26,10 +26,11 @@ pub mod obj;
 pub mod optimize;
 pub mod render;
 pub mod stl;
+mod surface;
 
 pub use model::{Material, Model, Part};
 pub use optimize::Simplify;
-pub use render::{RenderOptions, render_png};
+pub use render::{RenderOptions, Renderer, Style, render_png};
 
 /// The input can't be converted. Every variant is permanent: the same bytes fail the same way again.
 #[derive(Debug, Clone, PartialEq, Eq)]

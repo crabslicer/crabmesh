@@ -19,6 +19,9 @@ Use - for stdin or stdout; stdin also needs --format.
   --plain                convert: no meshopt compression, for readers that lack it
   --size <W>x<H>         picture size (default 800x600)
   --orbit <orbit>        camera, as in model-viewer (default '0deg 75deg auto')
+  --style solid|edges|mesh   edges outlines corners, mesh every triangle (default solid)
+  --color <#rrggbb>      colour for models that have none, such as STL
+  --smooth               shade curved surfaces as curved
   --no-shadow            leave out the floor shadow
 
 Exit codes: 0 done, 1 could not read or write a file, 2 bad input or usage.";
@@ -64,6 +67,9 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             "--mtl" => mtl = Some(read(&value()?)?),
             "--thumbnail" => picture = Some(value()?),
             "--plain" => compress = false,
+            "--style" => render.style = value()?.parse()?,
+            "--color" => render = render.with_color(&value()?)?,
+            "--smooth" => render.smooth = true,
             "--no-shadow" => render.shadow = false,
             "--orbit" => render = render.with_orbit(&value()?)?,
             "--up" => {

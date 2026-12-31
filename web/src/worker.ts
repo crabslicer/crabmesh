@@ -1,9 +1,10 @@
 import init, { Model, StlReader } from '../engine/crabmesh_web';
 
-import type { Request, Response } from './messages';
+import type { Look, Request, Response } from './messages';
 
 const engine = init();
 let model: Model | undefined;
+let look: Look = { style: 'solid', color: '#ffffff', smooth: false };
 
 const answer = (message: Response, transfer: Transferable[] = []) => self.postMessage(message, { transfer });
 const bytesOf = async (file: Blob) => new Uint8Array(await file.arrayBuffer());
@@ -32,6 +33,7 @@ async function open(request: Request & { type: 'open' }): Promise<void> {
 
   const start = performance.now();
   model = await read(request);
+  model.setLook(look.style, look.color, look.smooth);
   const glbBytes = model.toGlb(true).length;
 
   answer({
@@ -53,9 +55,12 @@ async function open(request: Request & { type: 'open' }): Promise<void> {
 async function handle(request: Request): Promise<void> {
   await engine;
   if (request.type === 'open') return open(request);
+  if (request.type === 'look') look = request.look;
   if (!model) return;
 
-  if (request.type === 'draw') {
+  if (request.type === 'look') {
+    model.setLook(look.style, look.color, look.smooth);
+  } else if (request.type === 'draw') {
     const { width, height, orbit, samples } = request;
     const pixels = new Uint8ClampedArray(model.toPixels(width, height, orbit, samples).buffer as ArrayBuffer);
     answer({ type: 'frame', pixels, width, height }, [pixels.buffer]);

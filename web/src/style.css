@@ -127,6 +127,15 @@ button:enabled {
   cursor: pointer;
 }
 
+input[type='color'] {
+  width: 3rem;
+  height: 2rem;
+  padding: 0.2rem;
+  background: var(--page);
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+}
+
 input[type='checkbox'] {
   margin: 0;
   width: 1.1rem;

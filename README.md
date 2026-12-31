@@ -50,6 +50,10 @@ crabmesh convert part.stl part.glb --thumbnail part.png
 crabmesh thumbnail part.glb part.png --orbit '30deg 70deg auto'
 ```
 
+`--style edges` draws lines along corners, which makes holes and steps much clearer on technical parts, and `--style mesh`
+outlines every triangle. `--color '#e2562c'` colours models that have no colours of their own, and `--smooth` shades
+curved surfaces as curved. They change the picture, not the GLB.
+
 `--orbit` takes a camera as model-viewer writes it. `crabmesh --help` lists the rest.
 
 From Rust, after `cargo add --git https://github.com/srs/crabmesh crabmesh`:
@@ -76,6 +80,7 @@ for await (const piece of file.stream()) reader.push(piece);
 
 const model = reader.finish(false); // false: Y is up
 const glb = model.toGlb(true);
+model.setLook('edges', '#e2562c', false); // style, colour, smooth
 const png = model.toPng(800, 600, '30deg 70deg auto');
 model.free();
 ```
@@ -115,6 +120,7 @@ The library keeps no global state and touches no files or network.
 - [x] Read OBJ, with normals and MTL colours
 - [x] Simplify, and write GLB with or without meshopt compression
 - [x] Thumbnails with a soft shadow, framed as model-viewer does
+- [x] Edges, mesh lines, colours and smooth shading
 - [x] A command, a WASI module and a browser demo
 - [ ] Packages on crates.io and npm
 - [ ] OBJ as a stream

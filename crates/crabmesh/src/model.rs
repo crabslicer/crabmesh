@@ -73,3 +73,7 @@ pub(crate) fn bounds<'a>(points: impl Iterator<Item = &'a [f32; 3]>) -> ([f32; 3
 pub(crate) fn usable(p: &[f32; 3]) -> bool {
     p.iter().all(|c| c.abs() < 1e15)
 }
+
+pub(crate) fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+}
