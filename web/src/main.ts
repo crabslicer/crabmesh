@@ -1,0 +1,149 @@
+import './style.css';
+
+import type { Converted, Request, Response } from './messages';
+import { SAMPLES } from './samples';
+import { View } from './view';
+
+function element<T extends Element>(selector: string): T {
+  const found = document.querySelector<T>(selector);
+  if (!found) throw new Error(`the page has no ${selector}`);
+
+  return found;
+}
+
+const fileInput = element<HTMLInputElement>('#file');
+const sampleSelect = element<HTMLSelectElement>('#sample');
+const upSelect = element<HTMLSelectElement>('#up');
+const simplifyInput = element<HTMLInputElement>('#simplify');
+const sizeSelect = element<HTMLSelectElement>('#picture-size');
+const downloadButton = element<HTMLButtonElement>('#download');
+const captureButton = element<HTMLButtonElement>('#capture');
+const status = element<HTMLElement>('#status');
+
+const worker = new Worker(new URL('./worker.ts', import.meta.url), { type: 'module' });
+const send = (request: Request) => worker.postMessage(request);
+
+const view = new View(element('#view'), send, (orbit) => {
+  element('#orbit').textContent = orbit;
+});
+
+let source: { name: string; file: Blob; mtl?: Blob } | undefined;
+let job = 0;
+
+function setState(state: 'busy' | 'ready' | 'failed', text: string): void {
+  document.body.dataset.state = state;
+  status.textContent = text;
+  downloadButton.disabled = captureButton.disabled = state !== 'ready';
+}
+
+function convert(): void {
+  if (!source) return;
+
+  setState('busy', 'Converting…');
+  send({ type: 'open', job: ++job, ...source, zUp: upSelect.value === 'z', simplify: simplifyInput.checked });
+}
+
+function openFiles(files: File[]): void {
+  const model = files.find((file) => /\.(stl|obj|glb)$/i.test(file.name));
+  if (!model) {
+    if (files.length) setState('failed', 'Choose an STL, OBJ or GLB file.');
+    return;
+  }
+
+  sampleSelect.value = '';
+  source = { name: model.name, file: model, mtl: files.find((file) => /\.mtl$/i.test(file.name)) };
+  convert();
+}
+
+function openSample(): void {
+  const sample = SAMPLES[sampleSelect.value];
+  if (!sample) return;
+
+  source = { name: sample.name, file: sample.make() };
+  convert();
+}
+
+worker.onmessage = ({ data }: MessageEvent<Response>) => {
+  if (data.type === 'frame') {
+    view.show(data.pixels, data.width, data.height);
+  } else if (data.type === 'file') {
+    save(new Blob([data.bytes], { type: data.mime }), data.extension);
+  } else if (data.type === 'failed') {
+    view.ready();
+    if (data.job === job) setState('failed', `Could not convert this: ${data.message}.`);
+  } else if (data.job === job) {
+    // Something else may have been chosen since; only the latest counts.
+    showFacts(data.result);
+    view.ready();
+    view.draw(true);
+  }
+};
+
+worker.onerror = () => setState('failed', 'The converter could not start in this browser.');
+
+function save(blob: Blob, extension: string): void {
+  const link = document.createElement('a');
+  link.href = URL.createObjectURL(blob);
+  link.download = `${source?.name.replace(/\.\w+$/, '') ?? 'model'}.${extension}`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 10_000);
+}
+
+function showFacts(result: Converted): void {
+  const number = new Intl.NumberFormat('en');
+  const bytes = (count: number) =>
+    count < 1e6 ? `${number.format(Math.ceil(count / 1000))} kB` : `${(count / 1e6).toFixed(1)} MB`;
+  const change = (from: string, to: string) => (from === to ? to : `${from} → ${to}`);
+  const facts: Record<string, string> = {
+    '#name': result.name,
+    '#size': result.size.map((length) => length.toFixed(1)).join(' × '),
+    '#triangles': change(number.format(result.sourceTriangles), number.format(result.triangles)),
+    '#bytes': change(bytes(result.sourceBytes), bytes(result.glbBytes)),
+    '#memory': bytes(result.memory),
+  };
+
+  for (const [selector, text] of Object.entries(facts)) {
+    element(selector).textContent = text;
+  }
+
+  setState('ready', `Converted in ${number.format(Math.max(1, Math.round(result.milliseconds)))} ms, on this computer.`);
+}
+
+fileInput.addEventListener('change', () => {
+  openFiles([...(fileInput.files ?? [])]);
+
+  // So that choosing the same file again, after changing it, is noticed.
+  fileInput.value = '';
+});
+sampleSelect.addEventListener('change', openSample);
+upSelect.addEventListener('change', convert);
+simplifyInput.addEventListener('change', convert);
+element('#reset').addEventListener('click', () => view.reset());
+downloadButton.addEventListener('click', () => send({ type: 'glb' }));
+captureButton.addEventListener('click', () => {
+  const [width, height] = sizeSelect.value.split('x').map(Number);
+  send({ type: 'png', width, height, orbit: view.orbit });
+});
+
+const hasFiles = (event: DragEvent) => event.dataTransfer?.types.includes('Files') ?? false;
+
+addEventListener('dragover', (event) => {
+  if (!hasFiles(event)) return;
+
+  event.preventDefault();
+  document.body.classList.add('dropping');
+});
+
+addEventListener('dragleave', (event) => {
+  if (!event.relatedTarget) document.body.classList.remove('dropping');
+});
+
+addEventListener('drop', (event) => {
+  if (!hasFiles(event)) return;
+
+  event.preventDefault();
+  document.body.classList.remove('dropping');
+  openFiles([...(event.dataTransfer?.files ?? [])]);
+});
+
+openSample();

@@ -1,0 +1,12 @@
+[package]
+name = "crabmesh"
+description = "Converts STL and OBJ to compressed GLB and renders thumbnails, without a browser or a GPU"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+meshopt-rs = "0.2.0"
+png = "0.18.1"
+serde_json = "1.0"

@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <meta name="description" content="Converts STL and OBJ files to small GLB files, and takes their picture, in your browser." />
+    <title>CrabMesh demo</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M8 2 14 13H2Z' fill='none' stroke='%23e2562c' stroke-width='2.4' stroke-linejoin='round'/%3E%3C/svg%3E" />
+    <script type="module" src="/src/main.ts"></script>
+  </head>
+  <body data-state="busy">
+    <aside>
+      <header>
+        <h1>CrabMesh</h1>
+        <p>Turns STL and OBJ files into small GLB files, and takes their picture. Your model never leaves your computer.</p>
+      </header>
+
+      <section class="open">
+        <label class="button" for="file">Open an STL or OBJ file</label>
+        <input id="file" class="visually-hidden" type="file" accept=".stl,.obj,.mtl,.glb" multiple />
+        <p class="hint">or drop one anywhere on the page, with its .mtl for colours</p>
+      </section>
+
+      <div class="field">
+        <label for="sample">Sample model</label>
+        <select id="sample">
+          <option value="" hidden>Your own file</option>
+          <option value="gear" selected>Gear</option>
+          <option value="knot">Knot (large)</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="up">Up axis</label>
+        <select id="up">
+          <option value="y">Y (glTF)</option>
+          <option value="z">Z (most CAD)</option>
+        </select>
+      </div>
+
+      <div class="field">
+        <label for="simplify">Simplify large models</label>
+        <input id="simplify" type="checkbox" checked />
+      </div>
+
+      <p id="status" role="status">Starting…</p>
+
+      <dl>
+        <div><dt>Model</dt><dd id="name">–</dd></div>
+        <div><dt>Size</dt><dd id="size">–</dd></div>
+        <div><dt>Triangles</dt><dd id="triangles">–</dd></div>
+        <div><dt>File</dt><dd id="bytes">–</dd></div>
+        <div><dt>Memory used</dt><dd id="memory">–</dd></div>
+      </dl>
+
+      <button id="download" class="button" type="button" disabled>Download GLB</button>
+
+      <footer>
+        <p><strong>No graphics card, no upload.</strong> The converter and the renderer are one Rust library, running in this page as WebAssembly.</p>
+      </footer>
+    </aside>
+
+    <main>
+      <canvas id="view" tabindex="0" role="img" aria-label="The model in 3D. Arrow keys turn it, plus and minus zoom."></canvas>
+      <button id="reset" type="button">Reset view</button>
+
+      <div class="picture">
+        <span class="orbit"><strong>Camera</strong> <output id="orbit">–</output></span>
+        <select id="picture-size" aria-label="Picture size">
+          <option value="800x600">800 × 600</option>
+          <option value="1600x1200">1600 × 1200</option>
+          <option value="1024x1024">1024 × 1024</option>
+        </select>
+        <button id="capture" type="button" disabled>Save picture</button>
+      </div>
+    </main>
+
+    <div class="drop" aria-hidden="true">Drop to convert</div>
+  </body>
+</html>

@@ -1,0 +1,24 @@
+/** What the page asks of the worker. */
+export type Request =
+  | { type: 'open'; job: number; name: string; file: Blob; mtl?: Blob; zUp: boolean; simplify: boolean }
+  | { type: 'draw'; width: number; height: number; orbit: string; samples: number }
+  | { type: 'glb' }
+  | { type: 'png'; width: number; height: number; orbit: string };
+
+export interface Converted {
+  name: string;
+  size: number[];
+  sourceTriangles: number;
+  triangles: number;
+  sourceBytes: number;
+  glbBytes: number;
+  memory: number;
+  milliseconds: number;
+}
+
+/** What the worker answers. */
+export type Response =
+  | { type: 'opened'; job: number; result: Converted }
+  | { type: 'failed'; job: number; message: string }
+  | { type: 'frame'; pixels: Uint8ClampedArray<ArrayBuffer>; width: number; height: number }
+  | { type: 'file'; bytes: Uint8Array<ArrayBuffer>; extension: string; mime: string };

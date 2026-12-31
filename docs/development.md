@@ -1,0 +1,33 @@
+# Development
+
+You need a recent stable [Rust](https://rustup.rs).
+
+```sh
+cargo test --release --workspace
+```
+
+Without `--release` the same tests pass, but the one with 1.6 million triangles is slow.
+
+## Run the demo
+
+You also need [Bun](https://bun.sh).
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130
+cd web
+bun install
+bun run dev
+```
+
+`bun run build` puts the finished page in `web/dist`. It is only files, so any web host will do, in any folder.
+
+## Build for WASI
+
+```sh
+rustup target add wasm32-wasip1
+cargo build --release --target wasm32-wasip1 -p crabmesh-cli
+```
+
+This gives `target/wasm32-wasip1/release/crabmesh.wasm`, the same command for any WASI runtime. It can only open files
+in the folders that the runtime lets it see.

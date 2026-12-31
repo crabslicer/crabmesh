@@ -1,0 +1,288 @@
+:root {
+  --page: #e9ebe8;
+  --panel: #f7f8f5;
+  --ink: #1d2422;
+  --muted: #5a6562;
+  --rule: #d3d8d4;
+  --accent: #d9481c;
+  --on-accent: #ffffff;
+  --focus: #0d6f82;
+  color-scheme: light dark;
+  font: 15px/1.5 ui-sans-serif, system-ui, sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --page: #171c1b;
+    --panel: #1f2625;
+    --ink: #e8ecea;
+    --muted: #9eaaa6;
+    --rule: #333d3b;
+    --accent: #ff7040;
+    --on-accent: #1a0d07;
+    --focus: #4fc0d4;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  height: 100dvh;
+  display: grid;
+  grid-template-columns: 20rem minmax(0, 1fr);
+  background: var(--page);
+  color: var(--ink);
+}
+
+aside {
+  display: flex;
+  flex-direction: column;
+  gap: 1.25rem;
+  padding: 1.5rem;
+  overflow-y: auto;
+  background: var(--panel);
+  border-right: 1px solid var(--rule);
+}
+
+h1 {
+  margin: 0 0 0.25rem;
+  font-size: 1.6rem;
+  line-height: 1.2;
+  letter-spacing: -0.02em;
+}
+
+p {
+  margin: 0;
+}
+
+header p,
+.hint,
+footer,
+dt,
+.orbit output {
+  color: var(--muted);
+}
+
+.button {
+  display: block;
+  width: 100%;
+  border: 0;
+  font: inherit;
+  padding: 0.65rem 1rem;
+  border-radius: 6px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+  text-align: center;
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.button:hover {
+  filter: brightness(1.07);
+}
+
+.hint {
+  margin-top: 0.4rem;
+  font-size: 0.875rem;
+  text-align: center;
+}
+
+.field {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+select,
+#reset,
+#capture {
+  font: inherit;
+  color: inherit;
+  background: var(--page);
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  padding: 0.35rem 0.6rem;
+}
+
+button:enabled {
+  cursor: pointer;
+}
+
+input[type='checkbox'] {
+  width: 1.1rem;
+  height: 1.1rem;
+  accent-color: var(--accent);
+}
+
+:focus-visible,
+.open:focus-within .button {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+#status {
+  padding-top: 1.25rem;
+  border-top: 1px solid var(--rule);
+  font-weight: 600;
+}
+
+[data-state='failed'] #status {
+  color: var(--accent);
+}
+
+dl {
+  margin: 0;
+  display: grid;
+  gap: 0.35rem;
+}
+
+dl div {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+footer {
+  margin-top: auto;
+  display: grid;
+  gap: 0.6rem;
+  font-size: 0.875rem;
+}
+
+footer strong {
+  color: var(--ink);
+}
+
+a {
+  color: inherit;
+}
+
+main {
+  position: relative;
+  min-width: 0;
+  display: grid;
+  grid-template-rows: minmax(0, 1fr) auto;
+}
+
+#view {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  touch-action: none;
+  cursor: grab;
+}
+
+#view:active {
+  cursor: grabbing;
+}
+
+#view:focus-visible {
+  outline-offset: -3px;
+}
+
+[data-state='busy'] main canvas {
+  opacity: 0.55;
+}
+
+main canvas {
+  transition: opacity 0.15s;
+}
+
+#reset {
+  position: absolute;
+  top: 1rem;
+  left: 1rem;
+  background: var(--panel);
+}
+
+.picture {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem 1rem;
+  padding: 0.9rem 1.5rem;
+  background: var(--panel);
+  border-top: 1px solid var(--rule);
+  font-variant-numeric: tabular-nums;
+}
+
+#capture,
+.field label,
+.orbit {
+  white-space: nowrap;
+}
+
+.orbit {
+  margin-right: auto;
+}
+
+.drop {
+  position: fixed;
+  inset: 0;
+  display: none;
+  place-items: center;
+  background: color-mix(in srgb, var(--page) 80%, transparent);
+  border: 4px solid var(--accent);
+  font-size: 2rem;
+  font-weight: 700;
+  pointer-events: none;
+}
+
+.dropping .drop {
+  display: grid;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+@media (max-width: 760px) {
+  body {
+    height: auto;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  main {
+    order: -1;
+    height: 72dvh;
+  }
+
+  aside {
+    border-right: 0;
+    border-top: 1px solid var(--rule);
+  }
+
+  .picture {
+    flex-wrap: wrap;
+    padding: 0.7rem 1rem;
+  }
+
+  .orbit {
+    flex-basis: 100%;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  main canvas {
+    transition: none;
+  }
+}

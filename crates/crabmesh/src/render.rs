@@ -1,0 +1,386 @@
+//! A small software renderer: one lit object on a transparent background with a soft floor shadow.
+//!
+//! The camera follows model-viewer's conventions (orbit, 30° field of view, automatic framing), so the
+//! same orbit string gives the same view.
+
+use crate::{Material, Model, Result, err};
+
+type V3 = [f32; 3];
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderOptions {
+    pub width: u32,
+    pub height: u32,
+    /// Degrees around the vertical axis; 0 looks at the front (+Z).
+    pub theta: f32,
+    /// Degrees from straight above.
+    pub phi: f32,
+    /// 1 frames the whole model; smaller moves closer.
+    pub distance: f32,
+    pub shadow: bool,
+    /// Samples per pixel along each axis.
+    pub supersample: u32,
+}
+
+impl Default for RenderOptions {
+    fn default() -> Self {
+        Self { width: 800, height: 600, theta: 0.0, phi: 75.0, distance: 1.05, shadow: true, supersample: 3 }
+    }
+}
+
+impl RenderOptions {
+    /// Read a model-viewer orbit, e.g. `30deg 70deg auto` or `0.5rad 70deg 120%`.
+    pub fn with_orbit(mut self, orbit: &str) -> Result<Self> {
+        let bad = || crate::Error(format!("unreadable camera orbit '{orbit}': expected e.g. '30deg 70deg auto'"));
+        let number = |s: &str| s.parse::<f32>().ok().filter(|v| v.is_finite()).ok_or_else(bad);
+        let words: Vec<&str> = orbit.split_ascii_whitespace().collect();
+        let (2 | 3, [theta, phi, ..]) = (words.len(), &words[..]) else { return Err(bad()) };
+        let angle = |s: &str, auto: f32| match (s, s.strip_suffix("deg"), s.strip_suffix("rad")) {
+            ("auto", ..) => Ok(auto),
+            (_, Some(deg), _) => number(deg),
+            (_, _, Some(rad)) => number(rad).map(f32::to_degrees),
+            _ => Err(bad()),
+        };
+        self.theta = angle(theta, self.theta)?;
+        self.phi = angle(phi, self.phi)?;
+        match words.get(2) {
+            None | Some(&"auto") => {}
+            Some(radius) => self.distance = number(radius.strip_suffix('%').ok_or_else(bad)?)? / 100.0,
+        }
+        Ok(self)
+    }
+}
+
+const FOV_DEGREES: f32 = 30.0;
+const EMPTY: u32 = u32::MAX;
+
+pub fn render_png(model: &Model, options: &RenderOptions) -> Result<Vec<u8>> {
+    let pixels = render_rgba(model, options)?;
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, options.width, options.height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+    encoder
+        .write_header()
+        .and_then(|mut w| w.write_image_data(&pixels))
+        .map_err(|e| crate::Error(format!("could not encode the PNG: {e}")))?;
+    Ok(out)
+}
+
+/// Straight-alpha sRGB, four bytes per pixel.
+pub fn render_rgba(model: &Model, o: &RenderOptions) -> Result<Vec<u8>> {
+    if !(1..=4096).contains(&o.width) || !(1..=4096).contains(&o.height) || !(1..=4).contains(&o.supersample) {
+        return err("image size must be 1 to 4096 pixels, with 1 to 4 samples per axis");
+    }
+    if model.triangle_count() == 0 {
+        return err("the model contains no triangles");
+    }
+    let camera = Camera::new(model, o);
+    let samples = o.supersample as usize;
+    let (w, h) = (o.width as usize * samples, o.height as usize * samples);
+    let visible = rasterize(model, &camera, w, h);
+    let shadow = o.shadow.then(|| Shadow::new(model, camera.radius));
+
+    let mut out = Vec::with_capacity((o.width * o.height * 4) as usize);
+    for y in 0..o.height as usize {
+        for x in 0..o.width as usize {
+            // Premultiplied sum, in display space like a browser's own antialiasing.
+            let mut sum = [0f32; 4];
+            for s in 0..samples * samples {
+                let (sx, sy) = (x * samples + s % samples, y * samples + s / samples);
+                let ray = camera.ray(sx as f32 + 0.5, sy as f32 + 0.5);
+                let hit = visible[sy * w + sx].1;
+                let floor = shadow.as_ref().map_or(0.0, |s| s.at(&camera, ray));
+                let (rgb, alpha) = if hit == EMPTY { ([0.0; 3], 0.0) } else { shade(model, hit, &camera, ray) };
+                for i in 0..3 {
+                    sum[i] += rgb[i] * alpha;
+                }
+                sum[3] += alpha + floor * (1.0 - alpha);
+            }
+            let scale = if sum[3] > 0.0 { 255.0 / sum[3] } else { 0.0 };
+            out.extend([sum[0], sum[1], sum[2]].map(|c| (c * scale + 0.5) as u8));
+            out.push((sum[3] / (samples * samples) as f32 * 255.0 + 0.5) as u8);
+        }
+    }
+    Ok(out)
+}
+
+struct Camera {
+    eye: V3,
+    right: V3,
+    up: V3,
+    forward: V3,
+    /// Pixels per unit at distance 1.
+    focal: f32,
+    center: [f32; 2],
+    radius: f32,
+}
+
+impl Camera {
+    fn new(model: &Model, o: &RenderOptions) -> Self {
+        let (min, max) = model.bounds();
+        let target = scale(add(min, max), 0.5);
+        let points = model.parts.iter().flat_map(|p| &p.positions);
+        let radius = points.map(|p| dot(sub(*p, target), sub(*p, target))).fold(0.0, f32::max).sqrt().max(1e-12);
+
+        // Portrait images are limited by their width, so fit the narrower side.
+        let half = (FOV_DEGREES / 2.0).to_radians();
+        let (w, h) = ((o.width * o.supersample) as f32, (o.height * o.supersample) as f32);
+        let focal = w.min(h) / 2.0 / half.tan();
+        // Always outside the bounding sphere, so nothing ever needs clipping.
+        let distance = (radius / half.sin() * o.distance).max(radius * 1.05);
+
+        // Not quite vertical, where "up" would be undefined.
+        let (theta, phi) = (o.theta.to_radians(), o.phi.clamp(0.1, 179.9).to_radians());
+        let back = [phi.sin() * theta.sin(), phi.cos(), phi.sin() * theta.cos()];
+        let right = [theta.cos(), 0.0, -theta.sin()];
+        Self {
+            eye: add(target, scale(back, distance)),
+            right,
+            up: cross(back, right),
+            forward: scale(back, -1.0),
+            focal,
+            center: [w / 2.0, h / 2.0],
+            radius,
+        }
+    }
+
+    /// Screen x and y, and 1/depth, which interpolates linearly on screen.
+    fn project(&self, p: V3) -> V3 {
+        let d = sub(p, self.eye);
+        let inv = 1.0 / dot(d, self.forward);
+        let k = self.focal * inv;
+        [self.center[0] + dot(d, self.right) * k, self.center[1] - dot(d, self.up) * k, inv]
+    }
+
+    fn ray(&self, x: f32, y: f32) -> V3 {
+        let (x, y) = ((x - self.center[0]) / self.focal, (self.center[1] - y) / self.focal);
+        normalize(add(self.forward, add(scale(self.right, x), scale(self.up, y))))
+    }
+}
+
+/// The nearest triangle per sample, as (1/depth, triangle number counted across all parts).
+fn rasterize(model: &Model, camera: &Camera, w: usize, h: usize) -> Vec<(f32, u32)> {
+    let mut buffer = vec![(0f32, EMPTY); w * h];
+    let mut id = 0;
+    for part in &model.parts {
+        let screen: Vec<V3> = part.positions.iter().map(|p| camera.project(*p)).collect();
+        for t in part.indices.chunks_exact(3) {
+            let [a, b, c] = [screen[t[0] as usize], screen[t[1] as usize], screen[t[2] as usize]];
+            fill([a, b, c], w, h, |x, y, bary| {
+                let inv = a[2] * bary[0] + b[2] * bary[1] + c[2] * bary[2];
+                let sample = &mut buffer[y * w + x];
+                if inv > sample.0 {
+                    *sample = (inv, id);
+                }
+            });
+            id += 1;
+        }
+    }
+    buffer
+}
+
+/// Visit every sample centre inside a 2D triangle, of either winding, with its barycentrics.
+fn fill(t: [V3; 3], w: usize, h: usize, mut visit: impl FnMut(usize, usize, V3)) {
+    let p = t.map(|v| [v[0] as f64, v[1] as f64]);
+    let area = (p[1][0] - p[0][0]) * (p[2][1] - p[0][1]) - (p[1][1] - p[0][1]) * (p[2][0] - p[0][0]);
+    if area == 0.0 || !area.is_finite() {
+        return;
+    }
+    // Samples sit at pixel centres; casting to usize clamps negatives to zero.
+    let low = |i: usize| (p[0][i].min(p[1][i]).min(p[2][i]) - 0.5).ceil() as usize;
+    let high = |i: usize, size: usize| ((p[0][i].max(p[1][i]).max(p[2][i]) + 0.5).floor().max(0.0) as usize).min(size);
+    let (x0, x1, y0, y1) = (low(0), high(0, w), low(1), high(1, h));
+    // Weight i is zero on the edge opposite corner i, and linear in x and y.
+    let edges: [[f64; 3]; 3] = std::array::from_fn(|i| {
+        let (a, b) = (p[(i + 1) % 3], p[(i + 2) % 3]);
+        let (dx, dy) = (-(b[1] - a[1]) / area, (b[0] - a[0]) / area);
+        [dx, dy, -(dx * a[0] + dy * a[1])]
+    });
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let b = edges.map(|e| e[0] * (x as f64 + 0.5) + e[1] * (y as f64 + 0.5) + e[2]);
+            if b[0] >= 0.0 && b[1] >= 0.0 && b[2] >= 0.0 {
+                visit(x, y, b.map(|v| v as f32));
+            }
+        }
+    }
+}
+
+fn shade(model: &Model, mut triangle: u32, camera: &Camera, ray: V3) -> (V3, f32) {
+    let part = model
+        .parts
+        .iter()
+        .find(|p| {
+            let count = p.indices.len() as u32 / 3;
+            let found = triangle < count;
+            triangle -= if found { 0 } else { count };
+            found
+        })
+        .expect("ids come from the same parts");
+    let at = triangle as usize * 3;
+    let corners: [usize; 3] = std::array::from_fn(|i| part.indices[at + i] as usize);
+    let [a, b, c] = corners.map(|i| part.positions[i]);
+    let face = cross(sub(b, a), sub(c, a));
+    // Both sides are drawn: meshes with flipped triangles are common and shouldn't show holes.
+    let side = if dot(face, ray) > 0.0 { -1.0 } else { 1.0 };
+    let mut normal = scale(normalize(face), side);
+    if let Some(normals) = &part.normals {
+        // Where the ray meets the triangle's plane, as barycentrics.
+        let t = dot(sub(a, camera.eye), face) / dot(ray, face);
+        let hit = add(camera.eye, scale(ray, t));
+        let area = dot(face, face);
+        let u = dot(cross(sub(c, b), sub(hit, b)), face) / area;
+        let v = dot(cross(sub(a, c), sub(hit, c)), face) / area;
+        let [na, nb, nc] = corners.map(|i| normals[i]);
+        let smooth = add(add(scale(na, u), scale(nb, v)), scale(nc, 1.0 - u - v));
+        if dot(smooth, smooth) > 1e-6 {
+            normal = scale(normalize(smooth), side);
+        }
+    }
+    let material = &model.materials[part.material];
+    (tone_map(light(material, normal, ray)), material.color[3])
+}
+
+/// A virtual photo studio, fixed in the world like model-viewer's: a bright ceiling, a grey floor and
+/// four softboxes. `spread` blurs it, from a mirror (0) to fully diffuse (1).
+fn studio(d: V3, spread: f32) -> f32 {
+    // Direction, brightness.
+    const BOXES: [(V3, f32); 4] =
+        [([0.48, 0.64, 0.60], 0.85), ([-0.80, 0.36, 0.48], 0.35), ([0.0, 0.50, -0.866], 0.5), ([0.28, 0.0, 0.96], 0.45)];
+    let sharpness = 1.0 / (0.04 + 0.9 * spread);
+    let sky = 0.13 + 0.24 * smoothstep(-0.25 - spread, 0.25 + spread, d[1]);
+    // Widening a lobe has to dim it by as much, or rough surfaces would gain light.
+    let lobe = |(dir, power): &(V3, f32)| {
+        let energy = (0.30 * sharpness).min(1.6);
+        power * energy * ((dot(d, *dir) - 1.0) * sharpness).exp()
+    };
+    sky + BOXES.iter().map(lobe).sum::<f32>()
+}
+
+fn light(m: &Material, n: V3, ray: V3) -> V3 {
+    let facing = (-dot(n, ray)).clamp(0.0, 1.0);
+    let mirror = sub(ray, scale(n, 2.0 * dot(ray, n)));
+    let diffuse = studio(n, 1.0);
+    let specular = studio(mirror, m.roughness * m.roughness);
+    std::array::from_fn(|i| {
+        let base = m.color[i];
+        let f0 = 0.04 + (base - 0.04) * m.metallic;
+        let fresnel = f0 + ((1.0 - m.roughness).max(f0) - f0) * (1.0 - facing).powi(5);
+        base * (1.0 - m.metallic) * diffuse + fresnel * specular
+    })
+}
+
+/// Khronos PBR Neutral, model-viewer's default, then sRGB.
+fn tone_map(c: V3) -> V3 {
+    const START: f32 = 0.8 - 0.04;
+    const DESATURATION: f32 = 0.15;
+    let low = c[0].min(c[1]).min(c[2]);
+    let offset = if low < 0.08 { low - 6.25 * low * low } else { 0.04 };
+    let mut c = c.map(|v| v - offset);
+    let peak = c[0].max(c[1]).max(c[2]);
+    if peak >= START {
+        let d = 1.0 - START;
+        let new_peak = 1.0 - d * d / (peak + d - START);
+        let g = 1.0 - 1.0 / (DESATURATION * (peak - new_peak) + 1.0);
+        c = c.map(|v| v * new_peak / peak * (1.0 - g) + new_peak * g);
+    }
+    c.map(|v| {
+        let v = v.clamp(0.0, 1.0);
+        if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
+    })
+}
+
+/// The model's outline seen from above, blurred, lying on the floor beneath it.
+struct Shadow {
+    floor: f32,
+    origin: [f32; 2],
+    cell: f32,
+    map: Vec<f32>,
+}
+
+impl Shadow {
+    const SIZE: usize = 256;
+    const STRENGTH: f32 = 0.42;
+
+    fn new(model: &Model, radius: f32) -> Self {
+        let (min, max) = model.bounds();
+        let span = (max[0] - min[0]).max(max[2] - min[2]) + radius * 0.9;
+        let cell = span / Self::SIZE as f32;
+        let origin = [(min[0] + max[0] - span) / 2.0, (min[2] + max[2] - span) / 2.0];
+        let mut map = vec![0f32; Self::SIZE * Self::SIZE];
+        for part in &model.parts {
+            let flat = |i: u32| {
+                let p = part.positions[i as usize];
+                [(p[0] - origin[0]) / cell, (p[2] - origin[1]) / cell, 0.0]
+            };
+            for t in part.indices.chunks_exact(3) {
+                fill([flat(t[0]), flat(t[1]), flat(t[2])], Self::SIZE, Self::SIZE, |x, y, _| map[y * Self::SIZE + x] = 1.0);
+            }
+        }
+        // Three box blurs are close to a Gaussian. Each pass blurs rows and transposes.
+        let reach = (radius * 0.12 / cell).round().max(1.0) as usize;
+        for _ in 0..6 {
+            map = blur_and_transpose(&map, Self::SIZE, reach);
+        }
+        // Just below the model, so its underside wins.
+        Self { floor: min[1] - radius * 1e-3, origin, cell, map }
+    }
+
+    fn at(&self, camera: &Camera, ray: V3) -> f32 {
+        let t = (self.floor - camera.eye[1]) / ray[1];
+        if ray[1] >= 0.0 || t <= 0.0 {
+            return 0.0; // seen from below, the floor is invisible
+        }
+        let place = |axis: usize, o: f32| (camera.eye[axis] + ray[axis] * t - o) / self.cell - 0.5;
+        let (x, y) = (place(0, self.origin[0]), place(2, self.origin[1]));
+        let last = (Self::SIZE - 1) as f32;
+        if !(0.0..last).contains(&x) || !(0.0..last).contains(&y) {
+            return 0.0;
+        }
+        let at = |dx: usize, dy: usize| self.map[(y as usize + dy) * Self::SIZE + x as usize + dx];
+        let (fx, fy) = (x.fract(), y.fract());
+        let top = at(0, 0) * (1.0 - fx) + at(1, 0) * fx;
+        let bottom = at(0, 1) * (1.0 - fx) + at(1, 1) * fx;
+        (top * (1.0 - fy) + bottom * fy) * Self::STRENGTH
+    }
+}
+
+fn blur_and_transpose(map: &[f32], size: usize, reach: usize) -> Vec<f32> {
+    let mut out = vec![0f32; size * size];
+    let window = (reach * 2 + 1) as f32;
+    for (y, line) in map.chunks_exact(size).enumerate() {
+        let mut sum: f32 = line[..reach.min(size)].iter().sum();
+        for x in 0..size {
+            sum += line.get(x + reach).unwrap_or(&0.0);
+            out[x * size + y] = sum / window;
+            sum -= if x >= reach { line[x - reach] } else { 0.0 };
+        }
+    }
+    out
+}
+
+fn smoothstep(a: f32, b: f32, v: f32) -> f32 {
+    let t = ((v - a) / (b - a)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+fn add(a: V3, b: V3) -> V3 {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+fn sub(a: V3, b: V3) -> V3 {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn scale(a: V3, k: f32) -> V3 {
+    a.map(|v| v * k)
+}
+fn dot(a: V3, b: V3) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn cross(a: V3, b: V3) -> V3 {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+fn normalize(a: V3) -> V3 {
+    let len = dot(a, a).sqrt();
+    if len > 0.0 { scale(a, 1.0 / len) } else { a }
+}

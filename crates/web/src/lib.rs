@@ -1,0 +1,98 @@
+//! The JavaScript side of [`crabmesh`].
+
+use wasm_bindgen::prelude::*;
+
+use crabmesh::{Format, Model, RenderOptions, Simplify, glb, parse, render, stl};
+
+/// A parsed model that stays in WebAssembly memory, so it can be drawn from many angles.
+#[wasm_bindgen(js_name = Model)]
+pub struct JsModel {
+    model: Model,
+}
+
+fn js(e: crabmesh::Error) -> JsError {
+    JsError::new(&e.0)
+}
+
+#[wasm_bindgen(js_class = Model)]
+impl JsModel {
+    /// `name` is a file name or extension. The model is simplified unless `simplify` is false.
+    #[wasm_bindgen(constructor)]
+    pub fn new(bytes: &[u8], name: &str, mtl: Option<Vec<u8>>, z_up: bool, simplify: bool) -> Result<JsModel, JsError> {
+        let mut model = parse(bytes, Format::from_name(name).map_err(js)?, mtl.as_deref()).map_err(js)?;
+        if z_up {
+            model.z_up_to_y_up();
+        }
+        model.optimize(level(simplify));
+        Ok(Self { model })
+    }
+
+    #[wasm_bindgen(getter, js_name = sourceTriangles)]
+    pub fn source_triangles(&self) -> usize {
+        self.model.source_triangles
+    }
+
+    #[wasm_bindgen(getter)]
+    pub fn triangles(&self) -> usize {
+        self.model.triangle_count()
+    }
+
+    /// Width, height and depth, in the file's own unit.
+    #[wasm_bindgen(getter)]
+    pub fn size(&self) -> Vec<f32> {
+        let (min, max) = self.model.bounds();
+        (0..3).map(|i| max[i] - min[i]).collect()
+    }
+
+    #[wasm_bindgen(js_name = toGlb)]
+    pub fn to_glb(&self, compress: bool) -> Vec<u8> {
+        glb::write(&self.model, compress)
+    }
+
+    /// `orbit` as in model-viewer, e.g. `30deg 70deg auto`.
+    #[wasm_bindgen(js_name = toPng)]
+    pub fn to_png(&self, width: u32, height: u32, orbit: &str) -> Result<Vec<u8>, JsError> {
+        let options = RenderOptions { width, height, ..Default::default() }.with_orbit(orbit).map_err(js)?;
+        render::render_png(&self.model, &options).map_err(js)
+    }
+
+    /// Raw RGBA for a canvas. `samples` per axis: 1 is quick enough to follow a drag, 3 is what `toPng` uses.
+    #[wasm_bindgen(js_name = toPixels)]
+    pub fn to_pixels(&self, width: u32, height: u32, orbit: &str, samples: u32) -> Result<Vec<u8>, JsError> {
+        let options = RenderOptions { width, height, supersample: samples, ..Default::default() };
+        render::render_rgba(&self.model, &options.with_orbit(orbit).map_err(js)?).map_err(js)
+    }
+}
+
+/// Reads an STL piece by piece, so a large file never has to be in memory.
+#[wasm_bindgen]
+pub struct StlReader {
+    reader: stl::Reader,
+    simplify: Simplify,
+}
+
+#[wasm_bindgen]
+impl StlReader {
+    #[wasm_bindgen(constructor)]
+    pub fn new(simplify: bool) -> Self {
+        Self { reader: stl::Reader::new(level(simplify)), simplify: level(simplify) }
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) -> Result<(), JsError> {
+        self.reader.push(bytes).map_err(js)
+    }
+
+    pub fn finish(self, z_up: bool) -> Result<JsModel, JsError> {
+        let mut model = self.reader.finish().map_err(js)?;
+        model.center();
+        if z_up {
+            model.z_up_to_y_up();
+        }
+        model.optimize(self.simplify);
+        Ok(JsModel { model })
+    }
+}
+
+fn level(simplify: bool) -> Simplify {
+    if simplify { Simplify::Auto } else { Simplify::None }
+}

@@ -1,0 +1,133 @@
+<div align="center">
+  <img src="docs/logo.svg" alt="" width="180">
+  <h1>CrabMesh</h1>
+  <p><strong>Turns STL and OBJ into small GLB files, and takes their picture. In the browser, on servers and on the command line.</strong></p>
+
+  <p>
+    <a href="#quickstart"><strong>Quickstart</strong></a> ·
+    <a href="#large-files-little-memory"><strong>Memory</strong></a> ·
+    <a href="#where-it-stands"><strong>Status</strong></a> ·
+    <a href="docs/development.md"><strong>Development</strong></a>
+  </p>
+</div>
+
+<br>
+
+CrabMesh is one Rust library that does what usually takes three.js, glTF-Transform and a headless Chrome. It needs no
+browser, no graphics card and no C++ code, so it runs wherever Rust or WebAssembly does.
+
+> [!IMPORTANT]
+> CrabMesh is new. It has been tried on a handful of models, on macOS and in Chrome. Nothing is published to crates.io
+> or npm yet.
+
+## Why CrabMesh?
+
+- **No heavy sandbox:** a thumbnail comes from a small software renderer, not from Chrome in a container. The command is
+  one file of under 1 MB.
+- **Convert in a web page:** the same code is about 180 kB of WebAssembly, compressed, and the model never leaves the
+  computer.
+- **Little memory:** large STL files are simplified while they are read, so they never have to fit in memory.
+- **Small files:** triangles are reduced, positions quantized and everything packed with meshopt, which three.js and
+  model-viewer can read.
+- **Files from strangers:** broken input gives an error, not a crash. The tests damage a GLB one byte at a time to check.
+
+## Quickstart
+
+On the command line:
+
+```bash
+cargo install --path crates/cli
+crabmesh convert part.stl part.glb --thumbnail part.png
+crabmesh thumbnail part.glb part.png --orbit '30deg 70deg auto'
+```
+
+`--orbit` takes a camera as model-viewer writes it. `crabmesh --help` lists the rest.
+
+From Rust:
+
+```rust
+use crabmesh::{Format, RenderOptions, Simplify, glb, parse, render_png};
+
+let mut model = parse(&bytes, Format::Obj, None)?;
+model.optimize(Simplify::Auto);
+
+let file = glb::write(&model, true);
+let picture = render_png(&model, &RenderOptions::default())?;
+```
+
+From JavaScript, with the module that `web/build-engine.sh` makes:
+
+```js
+import init, { StlReader } from './engine/crabmesh_web.js';
+
+await init();
+
+const reader = new StlReader(true); // true: simplify
+for await (const piece of file.stream()) reader.push(piece);
+
+const model = reader.finish(false); // false: Y is up
+const glb = model.toGlb(true);
+const png = model.toPng(800, 600, '30deg 70deg auto');
+model.free();
+```
+
+## Large files, little memory
+
+The most memory in use while converting one STL, and the time it took, on an Apple silicon Mac. The other column is
+three.js and glTF-Transform under Bun, with the same settings.
+
+| STL | three.js + glTF-Transform | CrabMesh |
+|---|---|---|
+| **59 MB**, 1.2 million triangles | 576 MB, 1.1 s | 95 MB, 0.6 s |
+| **235 MB**, 4.7 million triangles | 1739 MB, 3.6 s | 269 MB, 2.1 s |
+| **100 MB**, a noisy surface | 919 MB, 2.4 s | 142 MB, 1.3 s |
+| **100 MB**, noisy, triangles in random order | 894 MB, 3.1 s | 410 MB, 3.4 s |
+
+As WebAssembly, the 235 MB file took 167 MB in Chrome.
+
+The trick is to simplify every 500,000 triangles as they arrive, with the border of each block locked so that no cracks
+open. Only what is left is kept for a last pass over the whole model. That works best when neighbouring triangles are
+near each other in the file, as they usually are; the last row is what happens when they are not. With `--simplify none`
+every triangle is kept, and needs its memory.
+
+## What's in this repository
+
+| | |
+|---|---|
+| **[`crabmesh`](crates/crabmesh)** | The library: reads STL, OBJ and GLB, simplifies, writes GLB, draws PNG. |
+| **[`crabmesh-cli`](crates/cli)** | The `crabmesh` command. Also builds for WASI. |
+| **[`crabmesh-web`](crates/web)** and **[`web/`](web)** | The library for JavaScript, and the browser demo. |
+
+The library keeps no global state and touches no files or network.
+
+## Where it stands
+
+- [x] Read STL, binary and text, as a stream
+- [x] Read OBJ, with normals and MTL colours
+- [x] Simplify, and write GLB with or without meshopt compression
+- [x] Thumbnails with a soft shadow, framed as model-viewer does
+- [x] A command, a WASI module and a browser demo
+- [ ] Packages on crates.io and npm
+- [ ] OBJ as a stream
+- [ ] Textures
+- [ ] Concave OBJ polygons with more than three corners, which can come out wrong today
+
+STEP files need a CAD kernel, and are not planned.
+
+## Development
+
+```bash
+cargo test --release --workspace
+```
+
+[docs/development.md](docs/development.md) shows how to run the demo and build for WebAssembly.
+
+## Licence
+
+[MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), whichever you prefer. In short: use it in anything, open or closed, and keep
+the licence text with it. Unless you say otherwise, what you contribute is offered under both.
+
+## Thanks
+
+To Arseny Kapoulkine for [meshoptimizer](https://github.com/zeux/meshoptimizer), and to
+[meshopt-rs](https://github.com/yzsolt/meshopt-rs), its port to Rust, which does the hard part here.
