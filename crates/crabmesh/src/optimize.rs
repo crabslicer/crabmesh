@@ -33,7 +33,10 @@ impl Model {
         for part in &mut self.parts {
             weld(part);
         }
-        let target = match (level, self.facts.triangles) {
+        // Lattices are left out of the reckoning: they are never simplified on the way in.
+        let lattices: usize = self.parts.iter().filter(|p| p.lattice).map(|p| p.indices.len() / 3).sum();
+        let triangles = self.facts.triangles.saturating_sub(lattices);
+        let target = match (level, triangles) {
             (Simplify::None, _) | (Simplify::Auto, ..1000) => None,
             (Simplify::Auto, ..=50_000) => Some((0.5, 0.01)),
             (Simplify::Auto, _) => Some((0.2, 0.05)),
@@ -46,9 +49,10 @@ impl Model {
             SimplificationOptions::empty()
         };
         // An STL may already be partly simplified; the ratio is of what the file held.
-        let left = self.facts.triangles as f32 / self.triangle_count().max(1) as f32;
+        let left = triangles as f32 / self.triangle_count().saturating_sub(lattices).max(1) as f32;
         for part in &mut self.parts {
-            if let Some((ratio, error)) = target {
+            let left = if part.lattice { 1.0 } else { left };
+            if let Some((ratio, error)) = target.filter(|_| !part.lattice || matches!(level, Simplify::To { .. })) {
                 let goal = ((part.indices.len() as f32 / 3.0 * ratio * left) as usize * 3).min(part.indices.len());
                 let mut out = vec![0; part.indices.len()];
                 let len = match &part.normals {

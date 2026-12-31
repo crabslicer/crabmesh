@@ -19,6 +19,8 @@ pub(crate) struct Blocks {
     /// What is being collected, and what is left of earlier blocks. Both have the same parts in the same order.
     block: Vec<Part>,
     done: Vec<Part>,
+    /// One for each material that lattices have.
+    lattices: Vec<Part>,
     triangles: usize,
     flushed: bool,
 }
@@ -39,6 +41,7 @@ impl Blocks {
             only_measure: false,
             block: Vec::new(),
             done: Vec::new(),
+            lattices: Vec::new(),
             triangles: 0,
             flushed: false,
         }
@@ -82,6 +85,15 @@ impl Blocks {
         full
     }
 
+    /// Where a lattice with this material goes. It isn't simplified, so there is no need for blocks.
+    pub fn lattice(&mut self, material: usize) -> &mut Part {
+        let at = self.lattices.iter().position(|p| p.material == material).unwrap_or_else(|| {
+            self.lattices.push(Part { material, normals: Some(Vec::new()), lattice: true, ..Part::default() });
+            self.lattices.len() - 1
+        });
+        &mut self.lattices[at]
+    }
+
     pub fn finish(mut self, materials: Vec<Material>) -> Model {
         if self.flushed {
             self.flush();
@@ -89,6 +101,7 @@ impl Blocks {
             self.block.iter_mut().for_each(drop_flat_normals);
             self.done = self.block;
         }
+        self.done.append(&mut self.lattices);
         Model { parts: self.done, materials, facts: self.measure.finish() }
     }
 

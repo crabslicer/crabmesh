@@ -174,6 +174,7 @@ fn number<T: std::str::FromStr>(option: &str, text: &str) -> Result<T, Failure> 
 fn describe(facts: &Facts, as_json: bool) -> String {
     let Facts { triangles, size: [x, y, z], area, volume, watertight, unit } = *facts;
     if as_json {
+        let area = area.map_or("null".into(), |a| a.to_string());
         let volume = volume.map_or("null".into(), |v| v.to_string());
         let unit = unit.map_or("null".into(), |u| format!("\"{u}\""));
         return format!(
@@ -182,10 +183,12 @@ fn describe(facts: &Facts, as_json: bool) -> String {
     }
     let power = |p: &str| unit.map_or(String::new(), |u| format!(" {u}{p}"));
     let (length, square) = (power(""), power("²"));
-    let volume = volume.map_or("unknown, since it is not watertight".into(), |v| format!("{v:.2}{}", power("³")));
+    let why = if area.is_none() { "the rods of its lattice overlap" } else { "it is not watertight" };
+    let volume = volume.map_or(format!("unknown, since {why}"), |v| format!("{v:.2}{}", power("³")));
+    let area = area.map_or(format!("unknown, since {why}"), |a| format!("{a:.2}{square}"));
     let watertight = if watertight { "yes" } else { "no" };
     format!(
-        "Triangles   {triangles}\nSize        {x:.2} x {y:.2} x {z:.2}{length}\nArea        {area:.2}{square}\nVolume      {volume}\nWatertight  {watertight}\n"
+        "Triangles   {triangles}\nSize        {x:.2} x {y:.2} x {z:.2}{length}\nArea        {area}\nVolume      {volume}\nWatertight  {watertight}\n"
     )
 }
 

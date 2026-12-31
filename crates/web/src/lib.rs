@@ -60,13 +60,13 @@ impl JsModel {
         self.renderer.model().facts.unit.map(Into::into)
     }
 
-    /// The surface of the original, before simplifying.
+    /// The surface of the original, before simplifying. Undefined for a beam lattice, whose rods overlap.
     #[wasm_bindgen(getter)]
-    pub fn area(&self) -> f64 {
+    pub fn area(&self) -> Option<f64> {
         self.renderer.model().facts.area
     }
 
-    /// The volume of the original, or undefined when it isn't watertight.
+    /// The volume of the original, or undefined when it isn't watertight or is a beam lattice.
     #[wasm_bindgen(getter)]
     pub fn volume(&self) -> Option<f64> {
         self.renderer.model().facts.volume

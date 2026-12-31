@@ -18,8 +18,9 @@ export interface Converted {
   size: number[];
   /** Only when the file tells. */
   unit?: string;
-  area: number;
-  /** Only a watertight model has one. */
+  /** Not for a beam lattice, whose rods overlap. */
+  area?: number;
+  /** Only a watertight model has one, and not a beam lattice. */
   volume?: number;
   watertight: boolean;
   /** Whether the colour in `Look` makes a difference. */

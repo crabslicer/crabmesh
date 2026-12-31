@@ -357,6 +357,6 @@ fn concave_obj_faces_stay_inside_their_outline() {
         text += &(0..6).map(|i| format!("f{}\n", list(vec![low(i), low(i + 1), high(i + 1), high(i)]))).collect::<String>();
         let facts = parse(text.as_bytes(), Format::Obj, None).unwrap().facts;
         assert!(facts.watertight);
-        assert_eq!((facts.triangles, facts.volume, facts.area), (20, Some(20.0), 64.0), "{start}");
+        assert_eq!((facts.triangles, facts.volume, facts.area), (20, Some(20.0), Some(64.0)), "{start}");
     }
 }

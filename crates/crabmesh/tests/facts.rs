@@ -43,7 +43,7 @@ fn a_box_is_measured() {
     for at in [[0.0; 3], [5000.0, -3000.0, 800.0]] {
         let f = facts(&cuboid(at, [2.0, 3.0, 4.0]));
         assert_eq!((f.triangles, f.size, f.watertight), (12, [2.0, 3.0, 4.0], true));
-        assert!(close(f.area, 52.0) && close(f.volume.unwrap(), 24.0), "{f:?}");
+        assert!(close(f.area.unwrap(), 52.0) && close(f.volume.unwrap(), 24.0), "{f:?}");
     }
 }
 

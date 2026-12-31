@@ -7,8 +7,9 @@ pub struct Facts {
     pub triangles: usize,
     /// Width, height and depth.
     pub size: [f32; 3],
-    pub area: f64,
-    /// Only a watertight model has one.
+    /// Unknown for a beam lattice, whose rods run into each other.
+    pub area: Option<f64>,
+    /// Only a watertight model has one, and not a beam lattice.
     pub volume: Option<f64>,
     /// Every edge has a face on each side, and they agree on which way is out.
     pub watertight: bool,
@@ -44,6 +45,8 @@ pub(crate) struct Measure {
     /// surface walks every edge both ways, so all of it cancels out; anything else leaves a remainder, but for
     /// a chance of about one in 2^64. That saves remembering every edge.
     unmatched: u64,
+    /// Set when parts are known to run into each other, so that they can't be added up.
+    pub overlaps: bool,
 }
 
 impl Default for Measure {
@@ -57,6 +60,7 @@ impl Default for Measure {
             bodies: 0.0,
             origin: None,
             unmatched: 0,
+            overlaps: false,
         }
     }
 }
@@ -110,9 +114,9 @@ impl Measure {
         Facts {
             triangles: self.triangles,
             size: self.extent(),
-            area: self.area,
+            area: (!self.overlaps).then_some(self.area),
             // Negative when the whole model is inside out, which encloses just as much.
-            volume: watertight.then_some((self.bodies + self.volume.abs()) / 6.0),
+            volume: (watertight && !self.overlaps).then_some((self.bodies + self.volume.abs()) / 6.0),
             watertight,
             unit: None,
         }

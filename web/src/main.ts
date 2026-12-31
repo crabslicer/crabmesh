@@ -117,7 +117,7 @@ function showFacts(result: Converted): void {
     '#size': result.size.map((length) => length.toFixed(1)).join(' × ') + (result.unit ? ` ${result.unit}` : ''),
     // STL and OBJ files don't say which unit they use.
     '#volume': result.volume === undefined ? '–' : `${measure.format(result.volume)} ${unit}³`,
-    '#area': `${measure.format(result.area)} ${unit}²`,
+    '#area': result.area === undefined ? '–' : `${measure.format(result.area)} ${unit}²`,
     '#watertight': result.watertight ? 'Yes' : 'No',
     '#triangles': change(number.format(result.sourceTriangles), number.format(result.triangles)),
     '#bytes': change(bytes(result.sourceBytes), bytes(result.glbBytes)),

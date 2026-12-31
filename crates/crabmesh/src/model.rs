@@ -31,6 +31,10 @@ pub struct Part {
     pub normals: Option<Vec<[f32; 3]>>,
     pub indices: Vec<u32>,
     pub material: usize,
+    /// Built from the rods of a beam lattice, with as few triangles as will do. Only [`Simplify::To`] takes any away.
+    ///
+    /// [`Simplify::To`]: crate::Simplify::To
+    pub lattice: bool,
 }
 
 #[derive(Debug, Clone, Default)]

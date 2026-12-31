@@ -362,7 +362,7 @@ impl Reader<'_> {
             .copied()
             .collect();
         let material = index(&primitive["material"]).unwrap_or(usize::MAX);
-        self.parts.push(Part { positions, normals, indices, material });
+        self.parts.push(Part { positions, normals, indices, material, lattice: false });
         if self.parts.iter().map(|p| p.indices.len()).sum::<usize>() > 600_000_000 {
             return err("the GLB has too many triangles");
         }

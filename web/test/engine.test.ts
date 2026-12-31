@@ -207,4 +207,16 @@ describe('sample models', () => {
 
     expect({ doubled, open }).toEqual({ doubled: 0, open: 0 });
   });
+
+  test('builds beam lattices, which have no known area', () => {
+    const xml =
+      '<model unit="millimeter" xmlns="c" xmlns:b="b"><resources><object id="1"><mesh><vertices>' +
+      '<vertex x="0" y="0" z="0"/><vertex x="10" y="0" z="0"/></vertices><b:beamlattice radius="1" cap="butt"><b:beams>' +
+      '<b:beam v1="0" v2="1"/></b:beams></b:beamlattice></mesh></object></resources><build><item objectid="1"/></build></model>';
+    const file = zip('3D/3dmodel.model', new TextEncoder().encode(xml));
+    const model = new Model(file, 'rod.3mf', undefined, undefined, true);
+    expect(model.size[0]).toBe(10);
+    expect([model.area, model.volume, model.watertight]).toEqual([undefined, undefined, true]);
+    model.free();
+  });
 });

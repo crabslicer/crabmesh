@@ -294,14 +294,146 @@ fn thousands_of_colours_become_a_palette() {
     assert!(read(&model("", &object, "<item objectid=\"9\"/>")).unwrap().materials.len() <= 256);
 }
 
+/// An object with a beam lattice between points on the plate, 10 mm apart.
+fn lattice(attributes: &str, content: &str, placed: &str) -> String {
+    let points = "<vertex x=\"0\" y=\"0\" z=\"0\"/><vertex x=\"10\" y=\"0\" z=\"0\"/><vertex x=\"0\" y=\"10\" z=\"0\"/><vertex x=\"10\" y=\"7\" z=\"3\"/>";
+    let colours = "<basematerials id=\"5\"><base name=\"r\" displaycolor=\"#FF0000\"/><base name=\"b\" displaycolor=\"#0000FF\"/></basematerials>";
+    // To cut off at: everything between 2 and 6 along x.
+    let corners: String = (0..8)
+        .map(|i| format!("<vertex x=\"{}\" y=\"{}\" z=\"{}\"/>", 2 + (i & 1) * 4, (i >> 1 & 1) * 20 - 5, (i >> 2) * 20 - 5))
+        .collect();
+    let sides: String = [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]]
+        .iter()
+        .flat_map(|[a, b, c, d]| [[a, b, c], [a, c, d]])
+        .map(|[a, b, c]| format!("<triangle v1=\"{a}\" v2=\"{b}\" v3=\"{c}\"/>"))
+        .collect();
+    let cube = format!("<object id=\"9\"><mesh><vertices>{corners}</vertices><triangles>{sides}</triangles></mesh></object>");
+    model(
+        "xmlns:b=\"b\"",
+        &format!(
+            "{colours}{cube}<object id=\"1\"><mesh><vertices>{points}</vertices><triangles/>\
+             <b:beamlattice radius=\"1\" minlength=\"0.01\" {attributes}>{content}</b:beamlattice></mesh></object>"
+        ),
+        &format!("<item objectid=\"1\" {placed}/>"),
+    )
+}
+
+fn built(model: &str) -> Model {
+    read(model).unwrap()
+}
+
+fn beams(list: &str) -> String {
+    format!("<b:beams>{}</b:beams>", list.split(',').map(|b| format!("<b:beam {b}/>")).collect::<String>())
+}
+
+/// The signed volume of a model with a single rod or ball, and whether all normals point out of it.
+fn solid(m: &Model) -> (f64, bool) {
+    let part = &m.parts[0];
+    let normals = part.normals.as_ref().unwrap();
+    let (mut volume, mut out) = (0.0, true);
+    for t in part.indices.chunks_exact(3) {
+        let [a, b, c] = [0, 1, 2].map(|i| part.positions[t[i] as usize].map(f64::from));
+        let cross: [f64; 3] = std::array::from_fn(|i| {
+            let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+            (b[j] - a[j]) * (c[k] - a[k]) - (b[k] - a[k]) * (c[j] - a[j])
+        });
+        volume += (0..3).map(|i| a[i] * cross[i]).sum::<f64>() / 6.0;
+        out &= t.iter().all(|&i| (0..3).map(|k| cross[k] * normals[i as usize][k] as f64).sum::<f64>() > 0.0);
+    }
+    (volume, out)
+}
+
 #[test]
-fn lattices_are_named_as_the_problem() {
-    let beams = "<object id=\"1\"><mesh><vertices><vertex x=\"0\" y=\"0\" z=\"0\"/><vertex x=\"1\" y=\"0\" z=\"0\"/></vertices>\
-        <b:beamlattice radius=\"1\"><b:beams><b:beam v1=\"0\" v2=\"1\"/></b:beams></b:beamlattice></mesh></object>";
-    fails(&model("xmlns:b=\"b\"", beams, "<item objectid=\"1\"/>"), "beam lattice");
-    // Often with a mesh that only clips the beams, and isn't placed.
-    let clipped = format!("{beams}<object id=\"2\">{}</object>", cuboid([1.0; 3]));
-    fails(&model("xmlns:b=\"b\"", &clipped, "<item objectid=\"1\"/>"), "beam lattice");
+fn rods_have_their_radii_and_caps() {
+    use std::f64::consts::PI;
+    let ball = 4.0 / 3.0 * PI;
+    let cases = [
+        ("cap=\"butt\"", "v1=\"0\" v2=\"1\"", 10.0 * PI),
+        ("", "v1=\"0\" v2=\"1\"", 10.0 * PI + ball),
+        ("cap=\"hemisphere\"", "v1=\"1\" v2=\"0\" cap2=\"butt\"", 10.0 * PI + ball / 2.0),
+        ("cap=\"butt\"", "v1=\"0\" v2=\"1\" r1=\"2\"", 40.0 * PI),
+        ("cap=\"butt\"", "v1=\"0\" v2=\"1\" r1=\"3\" r2=\"1\"", 10.0 / 3.0 * PI * 13.0),
+    ];
+    for (attributes, beam, volume) in cases {
+        // Mirrored and stretched too, which mustn't turn it inside out.
+        for (placed, times) in [("", 1.0), ("transform=\"-1 0 0 0 1 0 0 0 1 0 0 0\"", 1.0), ("transform=\"1 0 0 0 1 0 1 0 3 0 0 0\"", 3.0)] {
+            let m = built(&lattice(attributes, &beams(beam), placed));
+            let (got, out) = solid(&m);
+            assert!((got / volume / times - 1.0).abs() < 0.02, "{beam} {placed}: {got} instead of {volume}");
+            assert!(out, "{beam} {placed}");
+            assert!(m.facts.watertight && m.facts.area.is_none() && m.facts.volume.is_none());
+        }
+    }
+}
+
+#[test]
+fn balls_sit_where_the_lattice_wants_them() {
+    let rod = beams("v1=\"0\" v2=\"1\"");
+    let size = |attributes: &str, balls: &str| {
+        let m = built(&lattice(&format!("cap=\"butt\" {attributes}"), &format!("{rod}{balls}"), ""));
+        assert!(m.facts.watertight);
+        m.facts.size[0]
+    };
+    let one = "<b:balls><b:ball vindex=\"1\" r=\"3\"/></b:balls>";
+    assert_eq!(size("", one), 10.0, "none are wanted");
+    assert!((12.8..13.2).contains(&size("ballmode=\"mixed\" ballradius=\"2\"", one)));
+    assert!((14.8..15.3).contains(&size("b:ballmode=\"all\" b:ballradius=\"2\"", one)));
+    assert!((13.8..14.3).contains(&size("ballmode=\"all\" ballradius=\"2\"", "")));
+}
+
+#[test]
+fn lattices_are_cut_off_at_another_shape() {
+    // This one goes through it at a slant.
+    for clipping in ["clippingmode", "clipping"] {
+        let m = built(&lattice(&format!("{clipping}=\"inside\" clippingmesh=\"9\""), &beams("v1=\"0\" v2=\"3\""), ""));
+        assert!(m.facts.watertight);
+        let [x, y, z] = m.facts.size;
+        assert!((x - 4.0).abs() < 0.001 && y < 6.0 && z < 4.0, "flush with both sides: {:?}", m.facts.size);
+    }
+    let m = built(&lattice("cap=\"butt\" clippingmode=\"outside\" clippingmesh=\"9\"", &beams("v1=\"0\" v2=\"3\""), ""));
+    assert!(m.facts.watertight);
+    let middle: Vec<_> = m.parts[0].positions.iter().filter(|p| p[0].abs() < 0.9).collect();
+    assert!(middle.is_empty(), "nothing is left inside: {middle:?}");
+    assert!(m.facts.size[0] > 9.9);
+
+    let gone = lattice("clippingmode=\"inside\" clippingmesh=\"9\"", &beams("v1=\"0\" v2=\"2\" r1=\"0.5\""), "");
+    fails(&gone, "no triangles");
+    fails(&lattice("clippingmode=\"inside\" clippingmesh=\"77\"", &beams("v1=\"0\" v2=\"1\""), ""), "isn't there");
+}
+
+#[test]
+fn lattices_have_colours_and_keep_their_shape() {
+    let list = "v1=\"0\" v2=\"1\",v1=\"0\" v2=\"2\" p1=\"1\",v1=\"1\" v2=\"3\" pid=\"5\" p1=\"1\"";
+    let mut m = built(&lattice("pid=\"5\" pindex=\"0\"", &beams(list), ""));
+    let one = 12 * 12;
+    assert_eq!(filaments(&m), [("b", 2 * one), ("r", one)]);
+    m.optimize(Simplify::Auto);
+    assert_eq!(m.triangle_count(), 3 * one);
+    let back = parse(&glb::write(&m, true), Format::Glb, None).unwrap();
+    assert!(back.parts.iter().all(|p| p.normals.is_some()));
+    m.optimize(Simplify::To { ratio: 0.3, error: 0.1 });
+    assert!(m.triangle_count() < 2 * one, "unless asked to");
+
+    // Many rods get fewer triangles each, and are left alone while a mesh beside them is simplified.
+    let many = beams(&vec!["v1=\"0\" v2=\"1\""; 2000].join(","));
+    let mut m = built(&lattice("", &many, ""));
+    assert_eq!(m.facts.triangles, 2000 * 64);
+    m.optimize(Simplify::Auto);
+    assert_eq!(m.triangle_count(), 2000 * 64);
+    let mut facts = Reader::facts_only(Format::ThreeMf);
+    facts.push(&zip(&[("_rels/.rels", RELS), ("3D/3dmodel.model", &lattice("", &many, ""))], Pack::Deflate)).unwrap();
+    assert_eq!(facts.finish_facts().unwrap(), m.facts);
+}
+
+#[test]
+fn broken_lattices_are_errors() {
+    fails(&lattice("", &beams("v1=\"0\" v2=\"4\""), ""), "missing vertex");
+    fails(&lattice("", &beams("v1=\"0\" v2=\"1\" r1=\"-1\""), ""), "unreadable r1");
+    fails(&lattice("", &beams("v1=\"0\" v2=\"1\" r1=\"NaN\""), ""), "unreadable r1");
+    fails(&lattice("", &beams("v1=\"0\""), ""), "v2");
+    fails(&lattice("", "<b:balls><b:ball vindex=\"9\"/></b:balls>", ""), "missing vertex");
+    fails(&lattice("", &beams("v1=\"1\" v2=\"1\""), ""), "no triangles");
+    fails(&lattice("", "", ""), "no triangles");
 }
 
 /// Bambu Studio and OrcaSlicer keep each object in its own file, with the shapes that change settings as `other`.
@@ -425,7 +557,7 @@ fn painted_colours_cut_triangles() {
 
     let again = parse(&glb::write(&m, false), Format::Glb, None).unwrap();
     assert!(again.facts.watertight, "cutting opens no gaps");
-    assert!(close(again.facts.area, m.facts.area));
+    assert!(close(again.facts.area.unwrap(), m.facts.area.unwrap()));
     m.optimize(Simplify::None);
     assert_eq!(m.triangle_count(), 54);
 
@@ -564,5 +696,5 @@ fn large_objects_are_simplified_in_blocks() {
     assert!(m.triangle_count() <= W * H * 4 / 5 + 2);
     let after = parse(&glb::write(&m, false), Format::Glb, None).unwrap().facts;
     assert!(m.facts.watertight && after.watertight, "no cracks between blocks or colours");
-    assert!((after.area / m.facts.area - 1.0).abs() < 0.005);
+    assert!((after.area.unwrap() / m.facts.area.unwrap() - 1.0).abs() < 0.005);
 }

@@ -32,7 +32,7 @@ browser, no graphics card and no C++ code, so it runs wherever Rust or WebAssemb
 
 - **No heavy sandbox:** a thumbnail comes from a small software renderer, not from Chrome in a container. The command is
   one file of about 1 MB.
-- **Convert in a web page:** the same code is about 280 kB of WebAssembly, compressed, and the model never leaves the
+- **Convert in a web page:** the same code is about 310 kB of WebAssembly, compressed, and the model never leaves the
   computer.
 - **Little memory:** large STL files are simplified while they are read, so they never have to fit in memory.
 - **Small files:** triangles are reduced, positions quantized and everything packed with meshopt, which three.js and
@@ -121,6 +121,7 @@ model.free();
 | **STL** | Binary and text. |
 | **OBJ** | Polygons of any shape, normals, and colours, opacity, metalness and roughness from an MTL file. |
 | **3MF** | Everything on the build plate, in place: copies, assemblies, mirrored parts and projects of several files. All units, as millimetres. Colours for objects and triangles, also mixed and layered ones. |
+| **Beam lattices in 3MF** | Rods and balls with their radii, ends and colours, also when they are cut off at another shape. Up to about a million. |
 | **OrcaSlicer and Bambu Studio projects** | The filament colour of each object and part, and colours painted on with the brush. Modifiers, negative parts and support shapes are left out. |
 | **GLB** | Its own files, and those of others. Textures, skins and animations are ignored. |
 
@@ -142,7 +143,8 @@ model.free();
 
 **Measures**
 
-- Triangles, size, surface area, volume and whether the model is watertight, all of the original file.
+- Triangles, size, surface area, volume and whether the model is watertight, all of the original file. Beam lattices get
+  no area or volume, since their rods run into each other.
 - STL of any size in about 2 MB of memory, and an OBJ of 84 MB in 16. As text, or as JSON for other programs.
 
 **Runs**
@@ -199,7 +201,6 @@ Everything under [Features](#features) works today. Not there yet:
 
 - [ ] Packages on crates.io and npm
 - [ ] Textures, and colours that change within a triangle
-- [ ] Beam lattices in 3MF, which are left out
 
 STEP files need a CAD kernel, and are not planned.
 

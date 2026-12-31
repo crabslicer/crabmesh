@@ -2,9 +2,9 @@
 //!
 //! Reads every object that the file places on the build plate, with its colours. Lengths become millimetres.
 //! Projects from Bambu Studio and OrcaSlicer get the colours of their filaments, also where they are painted on.
-//! Otherwise triangles take the colour of their first corner. Textures, beam lattices and slices are ignored.
+//! Otherwise triangles take the colour of their first corner. Textures and slices are ignored.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use quick_xml::events::{BytesStart, Event};
 
@@ -13,7 +13,9 @@ use crate::{
     blocks::Blocks,
     err,
     model::{srgb_to_linear, usable},
+    lattice::{Ball, Beam, Cap, Detail, Lattice},
     paint::Painted,
+    solid::Solid,
     zip::Archive,
 };
 
@@ -64,6 +66,8 @@ impl Project {
             settings: &settings,
             blocks,
             part_of: HashMap::new(),
+            detail: Detail::of(package.rods),
+            solids: HashMap::new(),
             triangles: 0,
             visits: 0,
         };
@@ -71,9 +75,6 @@ impl Project {
         let scale = [[unit, 0.0, 0.0], [0.0, unit, 0.0], [0.0, 0.0, unit], [0.0; 3]];
         for item in &package.items {
             scene.place(item, &scale, 0, 0)?;
-        }
-        if package.lattice && scene.blocks.measure.triangles() == 0 {
-            return err("the 3MF describes its shape as a beam lattice, which isn't supported");
         }
         let mut model = scene.blocks.finish(materials);
         model.facts = Facts { unit: Some("mm"), ..model.facts };
@@ -118,6 +119,7 @@ struct Object {
     paint: Vec<(u32, String)>,
     /// The most pieces that this can make.
     paint_size: usize,
+    lattice: Option<Box<Lattice>>,
     components: Vec<Placed>,
 }
 
@@ -130,7 +132,8 @@ struct Package {
     unit: f64,
     materials: Vec<Material>,
     material_of: HashMap<(String, [u32; 4]), u32>,
-    lattice: bool,
+    /// Rods and balls of all lattices.
+    rods: usize,
 }
 
 impl Package {
@@ -145,10 +148,18 @@ impl Package {
         let mut multiply: Vec<bool> = Vec::new();
         let mut current: Option<(u32, Object)> = None;
         let mut complete = false;
+        let mut defaults = Defaults::default();
 
         read_xml(archive, path, |event| {
             let (tag, empty) = match event {
                 Tag::Open(tag, empty) => (tag, empty),
+                Tag::Close("beamlattice") => {
+                    if let Some((_, object)) = &mut current {
+                        defaults.finish(object);
+                        self.rods += object.lattice.as_ref().map_or(0, |l| l.beams.len() + l.balls.len());
+                    }
+                    return Ok(());
+                }
                 Tag::Close("object") => {
                     objects.extend(current.take());
                     return Ok(());
@@ -219,7 +230,21 @@ impl Package {
                     let material = self.stack(layers);
                     groups.entry(group).or_default().push(material);
                 }
-                "beamlattice" => self.lattice = true,
+                "beamlattice" => {
+                    if let Some((_, object)) = &mut current {
+                        defaults = Defaults::read(tag, object, &groups)?;
+                    }
+                }
+                "beam" => {
+                    if let Some((_, object)) = &mut current {
+                        beam(tag, object, &defaults, &groups)?;
+                    }
+                }
+                "ball" => {
+                    if let Some((_, object)) = &mut current {
+                        ball(tag, object, &defaults, &groups)?;
+                    }
+                }
                 "object" => {
                     let mut object = Object {
                         helper: attribute(tag, "type")?.is_some_and(|t| t == "other"),
@@ -411,6 +436,129 @@ fn triangle(tag: &BytesStart, object: &mut Object, groups: &HashMap<u32, Vec<u32
     Ok(())
 }
 
+/// What a lattice says for all of its rods and balls.
+struct Defaults {
+    radius: f32,
+    shortest: f64,
+    cap: Cap,
+    group: Option<u32>,
+    material: u32,
+    /// Whether points get a ball: only those that are listed, or all.
+    balls: bool,
+    ball_everywhere: bool,
+    ball_radius: Option<f32>,
+}
+
+impl Default for Defaults {
+    fn default() -> Self {
+        Self {
+            radius: 0.0,
+            shortest: 0.0,
+            cap: Cap::Round,
+            group: None,
+            material: 0,
+            balls: false,
+            ball_everywhere: false,
+            ball_radius: None,
+        }
+    }
+}
+
+impl Defaults {
+    fn read(tag: &BytesStart, object: &mut Object, groups: &HashMap<u32, Vec<u32>>) -> Result<Self> {
+        // The first drafts of the extension had shorter names, which are still in use.
+        let clipping = attribute(tag, "clippingmode")?.or(attribute(tag, "clipping")?);
+        let clip = match clipping.as_deref() {
+            Some(mode @ ("inside" | "outside")) => Some((required(tag, "clippingmesh")?, mode == "inside")),
+            _ => None,
+        };
+        object.lattice = Some(Box::new(Lattice { clip, ..Lattice::default() }));
+        let balls = attribute(tag, "ballmode")?.unwrap_or_default();
+        let group = optional(tag, "pid")?;
+        Ok(Self {
+            radius: length(tag, "radius")?.map_or_else(|| err("the 3MF has a beam lattice without its radius"), Ok)?,
+            shortest: length(tag, "minlength")?.unwrap_or(0.0).into(),
+            cap: cap(tag, "cap")?.unwrap_or(Cap::Round),
+            group,
+            material: match group {
+                Some(group) => pick(groups, group, optional(tag, "pindex")?.unwrap_or(0)),
+                None => object.material,
+            },
+            balls: balls == "mixed" || balls == "all",
+            ball_everywhere: balls == "all",
+            ball_radius: length(tag, "ballradius")?,
+        })
+    }
+
+    /// The colour of one rod or ball.
+    fn pick(&self, tag: &BytesStart, index: &str, groups: &HashMap<u32, Vec<u32>>) -> Result<u32> {
+        let group = optional(tag, "pid")?.or(self.group);
+        Ok(match (group, optional(tag, index)?) {
+            (Some(group), Some(index)) => pick(groups, group, index),
+            _ => self.material,
+        })
+    }
+
+    /// Adds the balls that aren't listed.
+    fn finish(&self, object: &mut Object) {
+        let (Some(lattice), Some(radius), true) = (&mut object.lattice, self.ball_radius, self.ball_everywhere) else {
+            return;
+        };
+        let mut has_ball: HashSet<u32> = lattice.balls.iter().map(|b| b.center).collect();
+        for center in lattice.beams.iter().flat_map(|b| b.ends) {
+            if has_ball.insert(center) {
+                lattice.balls.push(Ball { center, radius, material: self.material });
+            }
+        }
+    }
+}
+
+fn beam(tag: &BytesStart, object: &mut Object, all: &Defaults, groups: &HashMap<u32, Vec<u32>>) -> Result<()> {
+    let ends = [required(tag, "v1")?, required(tag, "v2")?];
+    let [Some(a), Some(b)] = ends.map(|i| object.positions.get(i as usize)) else {
+        return err("the 3MF has a beam that refers to a missing vertex");
+    };
+    let long: f64 = (0..3).map(|i| (a[i] as f64 - b[i] as f64).powi(2)).sum::<f64>().sqrt();
+    if long == 0.0 || long < all.shortest {
+        return Ok(());
+    }
+    let first = length(tag, "r1")?;
+    let radii = [first.unwrap_or(all.radius), length(tag, "r2")?.or(first).unwrap_or(all.radius)];
+    let caps = [cap(tag, "cap1")?.unwrap_or(all.cap), cap(tag, "cap2")?.unwrap_or(all.cap)];
+    let material = all.pick(tag, "p1", groups)?;
+    if let Some(lattice) = &mut object.lattice {
+        lattice.beams.push(Beam { ends, radii, caps, material });
+    }
+    Ok(())
+}
+
+fn ball(tag: &BytesStart, object: &mut Object, all: &Defaults, groups: &HashMap<u32, Vec<u32>>) -> Result<()> {
+    let center = required(tag, "vindex")?;
+    if center as usize >= object.positions.len() {
+        return err("the 3MF has a ball that refers to a missing vertex");
+    }
+    let Some(radius) = length(tag, "r")?.or(all.ball_radius).filter(|_| all.balls) else { return Ok(()) };
+    let material = all.pick(tag, "p", groups)?;
+    if let Some(lattice) = &mut object.lattice {
+        lattice.balls.push(Ball { center, radius, material });
+    }
+    Ok(())
+}
+
+/// Spheres and half spheres are taken as the same. They only differ, by a little, where a rod gets thinner behind its
+/// end.
+fn cap(tag: &BytesStart, name: &str) -> Result<Option<Cap>> {
+    Ok(attribute(tag, name)?.map(|cap| if cap == "butt" { Cap::Flat } else { Cap::Round }))
+}
+
+fn length(tag: &BytesStart, name: &str) -> Result<Option<f32>> {
+    match attribute(tag, name)?.map(|v| v.trim().parse::<f32>()) {
+        None => Ok(None),
+        Some(Ok(length)) if (0.0..1e15).contains(&length) => Ok(Some(length)),
+        _ => err(format!("the 3MF has an unreadable {name}")),
+    }
+}
+
 /// What Bambu Studio and OrcaSlicer keep next to the model.
 #[derive(Default)]
 struct Settings {
@@ -500,19 +648,24 @@ struct Scene<'a> {
     settings: &'a Settings,
     blocks: Blocks,
     part_of: HashMap<u32, usize>,
+    detail: Detail,
+    /// What lattices are cut off at, by file and object.
+    solids: HashMap<(&'a str, u32), Solid>,
     /// Triangles placed so far, or as much work in vertices.
     triangles: usize,
     visits: usize,
 }
 
-impl Scene<'_> {
+impl<'a> Scene<'a> {
     /// `filament` is that of whatever it is part of.
-    fn place(&mut self, placed: &Placed, outer: &Transform, filament: u32, depth: usize) -> Result<()> {
+    fn place(&mut self, placed: &'a Placed, outer: &Transform, filament: u32, depth: usize) -> Result<()> {
         let Some(object) = self.package.files.get(&placed.path).and_then(|f| f.get(&placed.object)) else {
             return err(format!("the 3MF places object {}, which isn't there", placed.object));
         };
         self.visits += 1;
         self.triangles += object.triangles.len().max(object.positions.len() / 3) + object.paint_size;
+        let rods = object.lattice.as_ref().map_or(0, |l| l.beams.len() + l.balls.len());
+        self.triangles = self.triangles.saturating_add(rods.saturating_mul(self.detail.triangles()));
         if depth > DEEPEST {
             return err("the 3MF nests objects too deeply");
         }
@@ -530,6 +683,9 @@ impl Scene<'_> {
             _ => filament.max(1),
         };
         self.add(object, &transform, filament);
+        if let Some(lattice) = &object.lattice {
+            self.add_lattice(&placed.path, object, lattice, &transform, filament)?;
+        }
         object.components.iter().enumerate().try_for_each(|(i, component)| {
             let same = |part: &&PartSettings| part.object == component.object;
             // Parts can share a shape, and then only their order tells them apart.
@@ -542,6 +698,58 @@ impl Scene<'_> {
             let own = own.filter(|_| object.components.len() > 1);
             self.place(component, &transform, own.unwrap_or(filament), depth + 1)
         })
+    }
+
+    fn add_lattice(
+        &mut self,
+        path: &'a str,
+        object: &Object,
+        lattice: &Lattice,
+        transform: &Transform,
+        filament: u32,
+    ) -> Result<()> {
+        let solid = match lattice.clip {
+            None => None,
+            Some((id, _)) => {
+                let other = self.package.files.get(path).and_then(|f| f.get(&id));
+                let Some(other) = other.filter(|o| !o.triangles.is_empty() && o.positions.iter().all(usable)) else {
+                    return err("the 3MF cuts off a beam lattice at a shape that isn't there");
+                };
+                Some(&*self.solids.entry((path, id)).or_insert_with(|| Solid::new(&other.positions, &other.triangles)))
+            }
+        };
+        // Directions stay square to a surface when it is stretched, if they are shrunk by as much.
+        let [x, y, z, _] = transform;
+        let facing = [cross(y, z), cross(z, x), cross(x, y)];
+        let mirrored = dot(x, &facing[0]) < 0.0;
+        let base = self.settings.material(filament).unwrap_or(0);
+        self.blocks.measure.overlaps = true;
+        lattice.build(&object.positions, solid, self.detail, |material, shape| {
+            let points: Vec<_> = shape.points.iter().map(|p| apply(transform, p.map(|c| c as f32))).collect();
+            if !points.iter().all(usable) {
+                return;
+            }
+            let turned = |t: &[u32; 3]| if mirrored { [t[0], t[2], t[1]] } else { *t };
+            shape.triangles.iter().for_each(|t| self.blocks.measure.triangle(turned(t).map(|i| points[i as usize])));
+            if self.blocks.only_measures() {
+                return;
+            }
+            let material = self.palette[if material == 0 { base } else { material } as usize];
+            let part = self.blocks.lattice(material as usize);
+            let first = part.positions.len() as u32;
+            part.indices.extend(shape.triangles.iter().flat_map(turned).map(|i| first + i));
+            part.positions.extend(points);
+            let sign = if mirrored { -1.0 } else { 1.0 };
+            part.normals.get_or_insert_default().extend(shape.normals.iter().map(|n| {
+                let n: [f64; 3] = std::array::from_fn(|i| sign * (0..3).map(|k| n[k] * facing[k][i]).sum::<f64>());
+                let long = dot(&n, &n).sqrt();
+                n.map(|c| if long > 0.0 { (c / long) as f32 } else { 0.0 })
+            }));
+        });
+        if solid.is_some_and(Solid::gave_up) {
+            return err("the 3MF cuts off a beam lattice at a shape that is too complex");
+        }
+        Ok(())
     }
 
     fn add(&mut self, object: &Object, transform: &Transform, filament: u32) {

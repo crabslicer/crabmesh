@@ -22,6 +22,7 @@
 mod blocks;
 mod facts;
 pub mod glb;
+mod lattice;
 mod meshopt;
 pub mod model;
 pub mod obj;
@@ -30,6 +31,7 @@ mod paint;
 mod polygon;
 mod reader;
 pub mod render;
+mod solid;
 pub mod stl;
 mod surface;
 pub mod threemf;
