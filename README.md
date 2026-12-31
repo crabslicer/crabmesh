@@ -54,7 +54,27 @@ crabmesh thumbnail part.glb part.png --orbit '30deg 70deg auto'
 outlines every triangle. `--color '#e2562c'` colours models that have no colours of their own, and `--smooth` shades
 curved surfaces as curved. They change the picture, not the GLB.
 
-`--orbit` takes a camera as model-viewer writes it. `crabmesh --help` lists the rest.
+`--orbit` takes a camera as model-viewer writes it, or `front`, `back`, `left`, `right`, `top`, `bottom` or `iso`.
+Several of them fit in one picture, and `turntable` makes an animated PNG of one full turn:
+
+```bash
+crabmesh thumbnail part.stl sheet.png --views iso,front,right,top
+crabmesh turntable part.stl turn.png --frames 48 --seconds 4
+```
+
+`info` measures a file without converting it, and `--json` gives the same to other programs. Lengths are in the file's
+own unit, since STL and OBJ don't say which one that is:
+
+```console
+$ crabmesh info gear.stl
+Triangles   1152
+Size        79.70 x 80.00 x 14.00
+Area        13720.54
+Volume      52838.96
+Watertight  yes
+```
+
+`crabmesh --help` lists the rest.
 
 From Rust, after `cargo add --git https://github.com/srs/crabmesh crabmesh`:
 
@@ -82,6 +102,7 @@ const model = reader.finish(false); // false: Y is up
 const glb = model.toGlb(true);
 model.setLook('edges', '#e2562c', false); // style, colour, smooth
 const png = model.toPng(800, 600, '30deg 70deg auto');
+const { size, area, volume, watertight } = model; // of the original, before simplifying
 model.free();
 ```
 
@@ -121,6 +142,8 @@ The library keeps no global state and touches no files or network.
 - [x] Simplify, and write GLB with or without meshopt compression
 - [x] Thumbnails with a soft shadow, framed as model-viewer does
 - [x] Edges, mesh lines, colours and smooth shading
+- [x] Several views in one picture, and turntables
+- [x] Size, area, volume and whether a model is watertight
 - [x] A command, a WASI module and a browser demo
 - [ ] Packages on crates.io and npm
 - [ ] OBJ as a stream

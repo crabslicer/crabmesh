@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use meshopt_rs::simplify::{SimplificationOptions, simplify};
 
-use crate::{Material, Model, Part, Result, Simplify, err, model::usable};
+use crate::{Facts, Material, Model, Part, Result, Simplify, err, facts::Measure, model::usable};
 
 /// Triangles collected before they are simplified. Bounds the peak: the simplifier needs roughly
 /// 100 bytes per triangle it works on.
@@ -39,9 +39,8 @@ pub struct Reader {
     block: Part,
     seen: HashMap<[u32; 3], u32>,
     done: Part,
-    triangles: usize,
-    min: [f32; 3],
-    max: [f32; 3],
+    measure: Measure,
+    only_measure: bool,
 }
 
 impl Reader {
@@ -62,10 +61,15 @@ impl Reader {
             block: Part::default(),
             seen: HashMap::new(),
             done: Part::default(),
-            triangles: 0,
-            min: [f32::INFINITY; 3],
-            max: [f32::NEG_INFINITY; 3],
+            measure: Measure::default(),
+            only_measure: false,
         }
+    }
+
+    /// Reads the facts and keeps no geometry, so memory stays the same however large the file is. End with
+    /// [`finish_facts`](Self::finish_facts).
+    pub fn facts_only() -> Self {
+        Self { only_measure: true, ..Self::new(Simplify::None) }
     }
 
     pub fn push(&mut self, bytes: &[u8]) -> Result<()> {
@@ -80,13 +84,15 @@ impl Reader {
         Ok(())
     }
 
+    pub fn finish_facts(mut self) -> Result<Facts> {
+        self.end()?;
+        Ok(self.measure.finish())
+    }
+
     pub fn finish(mut self) -> Result<Model> {
-        if matches!(self.kind, Kind::Unknown) {
-            self.detect()?;
-        }
-        self.consume(true)?;
-        if matches!(self.kind, Kind::Binary { left: 1.. }) {
-            return err("the STL is truncated: it holds fewer triangles than it says");
+        self.end()?;
+        if self.only_measure {
+            return err("this reader only measures, and has no model to give");
         }
         let part = if self.done.indices.is_empty() {
             self.block
@@ -94,10 +100,21 @@ impl Reader {
             self.flush();
             self.done
         };
-        if part.indices.is_empty() {
+        Ok(Model { parts: vec![part], materials: vec![Material::default()], facts: self.measure.finish() })
+    }
+
+    fn end(&mut self) -> Result<()> {
+        if matches!(self.kind, Kind::Unknown) {
+            self.detect()?;
+        }
+        self.consume(true)?;
+        if matches!(self.kind, Kind::Binary { left: 1.. }) {
+            return err("the STL is truncated: it holds fewer triangles than it says");
+        }
+        if self.measure.triangles() == 0 {
             return err("the STL contains no triangles");
         }
-        Ok(Model { parts: vec![part], materials: vec![Material::default()], source_triangles: self.triangles })
+        Ok(())
     }
 
     fn detect(&mut self) -> Result<()> {
@@ -175,7 +192,10 @@ impl Reader {
         if !corners.iter().all(usable) {
             return;
         }
-        self.triangles += 1;
+        self.measure.triangle(corners);
+        if self.only_measure {
+            return;
+        }
         for p in corners {
             let p = p.map(|c| c + 0.0); // -0.0 equals 0.0 but has different bits
             let positions = &mut self.block.positions;
@@ -184,10 +204,6 @@ impl Reader {
                 positions.len() as u32 - 1
             });
             self.block.indices.push(index);
-            for i in 0..3 {
-                self.min[i] = self.min[i].min(p[i]);
-                self.max[i] = self.max[i].max(p[i]);
-            }
         }
         if self.ratio.is_some() && self.block.indices.len() >= BLOCK * 3 {
             self.flush();
@@ -197,7 +213,7 @@ impl Reader {
     /// Simplify the block and move what is left of it to `done`.
     fn flush(&mut self) {
         let Part { positions, indices, .. } = &mut self.block;
-        let extent = (0..3).map(|i| self.max[i] - self.min[i]).fold(0.0, f32::max);
+        let extent = self.measure.extent().into_iter().fold(0.0, f32::max);
         // The block's border is where it meets other blocks, so it has to stay exactly as it is.
         let options = SimplificationOptions::SimplifyLockBorder | SimplificationOptions::SimplifyErrorAbsolute;
         let goal = (indices.len() as f32 / 3.0 * self.ratio.unwrap_or(1.0)) as usize * 3;

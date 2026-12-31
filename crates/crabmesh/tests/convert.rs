@@ -89,7 +89,7 @@ fn large_stl_is_simplified_in_blocks_without_opening_seams() {
     reader.push(&binary_stl(&t, b"")).unwrap();
     let mut m = reader.finish().unwrap();
     assert!(m.triangle_count() < t.len() / 3, "blocks were simplified on the way in");
-    assert_eq!(m.source_triangles, t.len());
+    assert_eq!(m.facts.triangles, t.len());
     m.optimize(Simplify::Auto);
     assert!(m.triangle_count() <= t.len() / 5);
     assert_close(size(&m), [100.0, 20.0, 100.0], 0.5);

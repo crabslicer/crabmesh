@@ -85,9 +85,14 @@ impl RenderOptions {
         Ok(self)
     }
 
-    /// Read a model-viewer orbit, e.g. `30deg 70deg auto` or `0.5rad 70deg 120%`.
+    /// Point the camera with the name of a view, or with an orbit as model-viewer writes it, such as
+    /// `30deg 70deg auto` or `0.5rad 70deg 120%`.
     pub fn with_orbit(mut self, orbit: &str) -> Result<Self> {
-        let bad = || crate::Error(format!("unreadable camera orbit '{orbit}': expected e.g. '30deg 70deg auto'"));
+        if let Some((_, theta, phi)) = VIEWS.iter().find(|v| v.0 == orbit) {
+            (self.theta, self.phi) = (*theta, *phi);
+            return Ok(self);
+        }
+        let bad = || crate::Error(format!("unreadable camera orbit '{orbit}': expected e.g. 'top' or '30deg 70deg auto'"));
         let number = |s: &str| s.parse::<f32>().ok().filter(|v| v.is_finite()).ok_or_else(bad);
         let words: Vec<&str> = orbit.split_ascii_whitespace().collect();
         let (2 | 3, [theta, phi, ..]) = (words.len(), &words[..]) else { return Err(bad()) };
@@ -104,6 +109,30 @@ impl RenderOptions {
             Some(radius) => self.distance = number(radius.strip_suffix('%').ok_or_else(bad)?)? / 100.0,
         }
         Ok(self)
+    }
+}
+
+/// Name, degrees around, degrees from above.
+const VIEWS: [(&str, f32, f32); 7] = [
+    ("front", 0.0, 90.0),
+    ("back", 180.0, 90.0),
+    ("right", 90.0, 90.0),
+    ("left", -90.0, 90.0),
+    ("top", 0.0, 0.0),
+    ("bottom", 0.0, 180.0),
+    ("iso", 45.0, 54.7356),
+];
+
+/// One full turn around the model.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Turntable {
+    pub frames: u32,
+    pub seconds: f32,
+}
+
+impl Default for Turntable {
+    fn default() -> Self {
+        Self { frames: 48, seconds: 4.0 }
     }
 }
 
@@ -148,16 +177,44 @@ impl<'m> Renderer<'m> {
 
     pub fn png(&self, options: &RenderOptions) -> Result<Vec<u8>> {
         let pixels = self.rgba(options)?;
-        let mut out = Vec::new();
-        let mut encoder = png::Encoder::new(&mut out, options.width, options.height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
-        encoder
-            .write_header()
-            .and_then(|mut w| w.write_image_data(&pixels))
-            .map_err(|e| Error(format!("could not encode the PNG: {e}")))?;
-        Ok(out)
+        encode(options.width, options.height, None, std::iter::once(Ok(pixels)))
+    }
+
+    /// Several views side by side in one PNG, all at the same scale. `options` gives the size of each, and each of
+    /// `orbits` is what [`RenderOptions::with_orbit`] takes. Up to three share a row; more form a square.
+    pub fn sheet_png(&self, options: &RenderOptions, orbits: &[&str]) -> Result<Vec<u8>> {
+        if !(1..=16).contains(&orbits.len()) {
+            return err("a sheet holds 1 to 16 views");
+        }
+        let columns = if orbits.len() <= 3 { orbits.len() } else { (orbits.len() - 1).isqrt() + 1 };
+        let rows = orbits.len().div_ceil(columns);
+        let line = options.width as usize * 4;
+        // Checked here too, since the sheet is allocated before the first view is drawn.
+        if options.width > 4096 || options.height > 4096 {
+            return err("image size must be 1 to 4096 pixels, with 1 to 4 samples per axis");
+        }
+        let mut sheet = vec![0; line * columns * options.height as usize * rows];
+        for (i, orbit) in orbits.iter().enumerate() {
+            let view = self.rgba(&options.clone().with_orbit(orbit)?)?;
+            for (y, row) in view.chunks_exact(line).enumerate() {
+                let at = ((i / columns * options.height as usize + y) * columns + i % columns) * line;
+                sheet[at..at + line].copy_from_slice(row);
+            }
+        }
+        let (width, height) = (options.width * columns as u32, options.height * rows as u32);
+        encode(width, height, None, std::iter::once(Ok(sheet)))
+    }
+
+    /// An animated PNG that turns the model once and repeats. It starts at the camera in `options`.
+    pub fn turntable_png(&self, options: &RenderOptions, turn: Turntable) -> Result<Vec<u8>> {
+        if !(2..=360).contains(&turn.frames) || !(0.1..=60.0).contains(&turn.seconds) {
+            return err("a turntable takes 2 to 360 frames and 0.1 to 60 seconds");
+        }
+        let frames = (0..turn.frames).map(|i| {
+            let theta = options.theta + 360.0 * i as f32 / turn.frames as f32;
+            self.rgba(&RenderOptions { theta, ..options.clone() })
+        });
+        encode(options.width, options.height, Some(turn), frames)
     }
 
     /// Straight-alpha sRGB, four bytes per pixel.
@@ -228,6 +285,31 @@ impl<'m> Renderer<'m> {
         }
         Ok(out)
     }
+}
+
+fn encode(
+    width: u32,
+    height: u32,
+    turn: Option<Turntable>,
+    frames: impl Iterator<Item = Result<Vec<u8>>>,
+) -> Result<Vec<u8>> {
+    let failed = |e: png::EncodingError| Error(format!("could not encode the PNG: {e}"));
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
+    if let Some(turn) = turn {
+        encoder.set_animated(turn.frames, 0).map_err(failed)?;
+        let delay = (turn.seconds * 1000.0 / turn.frames as f32).round().max(1.0) as u16;
+        encoder.set_frame_delay(delay, 1000).map_err(failed)?;
+    }
+    let mut writer = encoder.write_header().map_err(failed)?;
+    for frame in frames {
+        writer.write_image_data(&frame?).map_err(failed)?;
+    }
+    writer.finish().map_err(failed)?;
+    Ok(out)
 }
 
 /// Only plain white without a name is up for colouring: that is how a file without materials arrives.

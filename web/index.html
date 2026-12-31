@@ -68,6 +68,9 @@
       <dl>
         <div><dt>Model</dt><dd id="name">–</dd></div>
         <div><dt>Size</dt><dd id="size">–</dd></div>
+        <div><dt>Volume</dt><dd id="volume">–</dd></div>
+        <div><dt>Surface</dt><dd id="area">–</dd></div>
+        <div><dt>Watertight</dt><dd id="watertight">–</dd></div>
         <div><dt>Triangles</dt><dd id="triangles">–</dd></div>
         <div><dt>File</dt><dd id="bytes">–</dd></div>
         <div><dt>Memory used</dt><dd id="memory">–</dd></div>
@@ -87,6 +90,11 @@
 
       <div class="picture">
         <span class="orbit"><strong>Camera</strong> <output id="orbit">–</output></span>
+        <select id="picture-kind" aria-label="What to save">
+          <option value="png">This view</option>
+          <option value="sheet">Four views</option>
+          <option value="turntable">Turntable</option>
+        </select>
         <select id="picture-size" aria-label="Picture size">
           <option value="800x600">800 × 600</option>
           <option value="1600x1200">1600 × 1200</option>

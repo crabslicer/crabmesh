@@ -33,6 +33,7 @@ body {
   height: 100dvh;
   display: grid;
   grid-template-columns: 20rem minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
   background: var(--page);
   color: var(--ink);
 }
@@ -198,6 +199,7 @@ main {
   min-width: 0;
   display: grid;
   grid-template-rows: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr);
 }
 
 #view {
@@ -233,6 +235,7 @@ main canvas {
 
 .picture {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.6rem 1rem;
   padding: 0.9rem 1.5rem;
@@ -279,6 +282,7 @@ main canvas {
   body {
     height: auto;
     grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: none;
   }
 
   main {
@@ -292,7 +296,7 @@ main canvas {
   }
 
   .picture {
-    flex-wrap: wrap;
+    gap: 0.6rem;
     padding: 0.7rem 1rem;
   }
 

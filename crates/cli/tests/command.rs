@@ -85,6 +85,41 @@ fn styles_change_the_picture() {
 }
 
 #[test]
+fn tells_facts_for_people_and_programs() {
+    let f = Folder::new("info");
+    let stl = f.file("t.stl", TRIANGLE);
+    let text = |args: &[&str]| {
+        let out = crabmesh(args, TRIANGLE);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert!(text(&["info", &stl]).contains("Watertight  no"));
+    let json = r#"{"triangles":1,"size":[1,1,0],"area":0.5,"volume":null,"watertight":false}"#;
+    assert_eq!(text(&["info", &stl, "--json"]).trim(), json);
+    assert_eq!(text(&["info", "-", "--json", "--format", "stl"]).trim(), json);
+    assert!(text(&["info", &stl, "--json", "--up", "z"]).contains("[1,0,1]"));
+    assert_fails(&["info"], 2, "expected a command");
+    assert_fails(&["info", &stl, "extra"], 2, "expected a command");
+}
+
+#[test]
+fn draws_sheets_and_turntables() {
+    let f = Folder::new("sheet");
+    let (stl, out) = (f.file("t.stl", TRIANGLE), f.path("out.png"));
+    let width = |args: &[&str]| {
+        let result = crabmesh(args, "");
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        let png = std::fs::read(&out).unwrap();
+        (u32::from_be_bytes(png[16..20].try_into().unwrap()), png.windows(4).any(|w| w == b"acTL"))
+    };
+    assert_eq!(width(&["thumbnail", &stl, &out, "--size", "40x30", "--views", "iso, front,top"]), (120, false));
+    assert_eq!(width(&["turntable", &stl, &out, "--size", "40x30", "--frames", "3"]), (40, true));
+    assert_fails(&["thumbnail", &stl, &out, "--views", "front,sideways"], 2, "camera orbit");
+    assert_fails(&["turntable", &stl, &out, "--frames", "many"], 2, "--frames must be a number");
+    assert_fails(&["turntable", &stl, &out, "--frames", "1"], 2, "2 to 360 frames");
+}
+
+#[test]
 fn works_in_a_pipe() {
     let out = crabmesh(&["convert", "-", "-", "--format", "stl"], TRIANGLE);
     assert!(out.status.success());

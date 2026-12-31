@@ -19,6 +19,7 @@
 //!
 //! For large STL files use [`stl::Reader`], which simplifies while it reads and so needs far less memory.
 
+mod facts;
 pub mod glb;
 mod meshopt;
 pub mod model;
@@ -28,9 +29,10 @@ pub mod render;
 pub mod stl;
 mod surface;
 
+pub use facts::Facts;
 pub use model::{Material, Model, Part};
 pub use optimize::Simplify;
-pub use render::{RenderOptions, Renderer, Style, render_png};
+pub use render::{RenderOptions, Renderer, Style, Turntable, render_png};
 
 /// The input can't be converted. Every variant is permanent: the same bytes fail the same way again.
 #[derive(Debug, Clone, PartialEq, Eq)]

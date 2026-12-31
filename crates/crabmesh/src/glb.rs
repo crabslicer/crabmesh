@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 
-use crate::{Material, Model, Part, Result, err, meshopt, model::bounds, model::usable};
+use crate::{Facts, Material, Model, Part, Result, err, meshopt, model::bounds, model::usable};
 
 const MAGIC: u32 = 0x4654_6C67;
 const JSON_CHUNK: u32 = 0x4E4F_534A;
@@ -235,8 +235,9 @@ pub fn read(bytes: &[u8]) -> Result<Model> {
     for part in &mut reader.parts {
         part.material = part.material.min(fallback);
     }
-    let source_triangles = reader.parts.iter().map(|p| p.indices.len() / 3).sum();
-    Ok(Model { parts: reader.parts, materials, source_triangles })
+    let mut model = Model { parts: reader.parts, materials, facts: Facts::default() };
+    model.facts = Facts::of(&model);
+    Ok(model)
 }
 
 fn index(v: &Value) -> Option<usize> {

@@ -1,3 +1,5 @@
+use crate::Facts;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Material {
     pub name: String,
@@ -28,8 +30,8 @@ pub struct Part {
 pub struct Model {
     pub parts: Vec<Part>,
     pub materials: Vec<Material>,
-    /// Triangles in the file. More than `triangle_count` once anything has been simplified.
-    pub source_triangles: usize,
+    /// What the file held. Simplifying the model doesn't change these.
+    pub facts: Facts,
 }
 
 impl Model {
@@ -55,6 +57,7 @@ impl Model {
 
     /// Turn a Z-up model (CAD, 3D printing) into glTF's Y-up.
     pub fn z_up_to_y_up(&mut self) {
+        self.facts.size.swap(1, 2);
         for part in &mut self.parts {
             for v in part.positions.iter_mut().chain(part.normals.iter_mut().flatten()) {
                 *v = [v[0], v[2], -v[1]];

@@ -33,7 +33,7 @@ impl Model {
         for part in &mut self.parts {
             weld(part);
         }
-        let target = match (level, self.source_triangles) {
+        let target = match (level, self.facts.triangles) {
             (Simplify::None, _) | (Simplify::Auto, ..1000) => None,
             (Simplify::Auto, ..=50_000) => Some((0.5, 0.01)),
             (Simplify::Auto, _) => Some((0.2, 0.05)),
@@ -46,7 +46,7 @@ impl Model {
             SimplificationOptions::empty()
         };
         // An STL may already be partly simplified; the ratio is of what the file held.
-        let left = self.source_triangles as f32 / self.triangle_count().max(1) as f32;
+        let left = self.facts.triangles as f32 / self.triangle_count().max(1) as f32;
         for part in &mut self.parts {
             if let Some((ratio, error)) = target {
                 let goal = ((part.indices.len() as f32 / 3.0 * ratio * left) as usize * 3).min(part.indices.len());

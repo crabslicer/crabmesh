@@ -18,6 +18,7 @@ const simplifyInput = element<HTMLInputElement>('#simplify');
 const styleSelect = element<HTMLSelectElement>('#style');
 const colorInput = element<HTMLInputElement>('#color');
 const smoothInput = element<HTMLInputElement>('#smooth');
+const kindSelect = element<HTMLSelectElement>('#picture-kind');
 const sizeSelect = element<HTMLSelectElement>('#picture-size');
 const downloadButton = element<HTMLButtonElement>('#download');
 const captureButton = element<HTMLButtonElement>('#capture');
@@ -37,6 +38,7 @@ function setState(state: 'busy' | 'ready' | 'failed', text: string): void {
   document.body.dataset.state = state;
   status.textContent = text;
   downloadButton.disabled = captureButton.disabled = state !== 'ready';
+  captureButton.textContent = 'Save picture';
 }
 
 function convert(): void {
@@ -79,6 +81,8 @@ worker.onmessage = ({ data }: MessageEvent<Response>) => {
     view.show(data.pixels, data.width, data.height);
   } else if (data.type === 'file') {
     save(new Blob([data.bytes], { type: data.mime }), data.extension);
+    captureButton.disabled = document.body.dataset.state !== 'ready';
+    captureButton.textContent = 'Save picture';
   } else if (data.type === 'failed') {
     view.ready();
     if (data.job === job) setState('failed', `Could not convert this: ${data.message}.`);
@@ -105,9 +109,14 @@ function showFacts(result: Converted): void {
   const bytes = (count: number) =>
     count < 1e6 ? `${number.format(Math.ceil(count / 1000))} kB` : `${(count / 1e6).toFixed(1)} MB`;
   const change = (from: string, to: string) => (from === to ? to : `${from} → ${to}`);
+  const measure = new Intl.NumberFormat('en', { maximumSignificantDigits: 4 });
   const facts: Record<string, string> = {
     '#name': result.name,
     '#size': result.size.map((length) => length.toFixed(1)).join(' × '),
+    // STL and OBJ files don't say which unit they use.
+    '#volume': result.volume === undefined ? '–' : `${measure.format(result.volume)} units³`,
+    '#area': `${measure.format(result.area)} units²`,
+    '#watertight': result.watertight ? 'Yes' : 'No',
     '#triangles': change(number.format(result.sourceTriangles), number.format(result.triangles)),
     '#bytes': change(bytes(result.sourceBytes), bytes(result.glbBytes)),
     '#memory': bytes(result.memory),
@@ -136,7 +145,10 @@ element('#reset').addEventListener('click', () => view.reset());
 downloadButton.addEventListener('click', () => send({ type: 'glb' }));
 captureButton.addEventListener('click', () => {
   const [width, height] = sizeSelect.value.split('x').map(Number);
-  send({ type: 'png', width, height, orbit: view.orbit });
+  // A turntable takes a few seconds.
+  captureButton.disabled = true;
+  captureButton.textContent = 'Drawing…';
+  send({ type: kindSelect.value as 'png' | 'sheet' | 'turntable', width, height, orbit: view.orbit });
 });
 
 const hasFiles = (event: DragEvent) => event.dataTransfer?.types.includes('Files') ?? false;

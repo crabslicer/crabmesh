@@ -2,7 +2,7 @@
 
 use wasm_bindgen::prelude::*;
 
-use crabmesh::{Format, Model, RenderOptions, Renderer, Simplify, glb, parse, stl};
+use crabmesh::{Format, Model, RenderOptions, Renderer, Simplify, Turntable, glb, parse, stl};
 
 /// A parsed model that stays in WebAssembly memory, so it can be drawn from many angles.
 #[wasm_bindgen(js_name = Model)]
@@ -36,7 +36,7 @@ impl JsModel {
 
     #[wasm_bindgen(getter, js_name = sourceTriangles)]
     pub fn source_triangles(&self) -> usize {
-        self.renderer.model().source_triangles
+        self.renderer.model().facts.triangles
     }
 
     #[wasm_bindgen(getter)]
@@ -44,11 +44,28 @@ impl JsModel {
         self.renderer.model().triangle_count()
     }
 
-    /// Width, height and depth, in the file's own unit.
+    /// Width, height and depth of the original, in the file's own unit.
     #[wasm_bindgen(getter)]
     pub fn size(&self) -> Vec<f32> {
-        let (min, max) = self.renderer.model().bounds();
-        (0..3).map(|i| max[i] - min[i]).collect()
+        self.renderer.model().facts.size.to_vec()
+    }
+
+    /// The surface of the original, before simplifying.
+    #[wasm_bindgen(getter)]
+    pub fn area(&self) -> f64 {
+        self.renderer.model().facts.area
+    }
+
+    /// The volume of the original, or undefined when it isn't watertight.
+    #[wasm_bindgen(getter)]
+    pub fn volume(&self) -> Option<f64> {
+        self.renderer.model().facts.volume
+    }
+
+    /// Whether the original encloses a volume, with every edge between two faces.
+    #[wasm_bindgen(getter)]
+    pub fn watertight(&self) -> bool {
+        self.renderer.model().facts.watertight
     }
 
     #[wasm_bindgen(js_name = toGlb)]
@@ -68,11 +85,32 @@ impl JsModel {
         Ok(())
     }
 
-    /// `orbit` as in model-viewer, e.g. `30deg 70deg auto`.
+    /// `orbit` as in model-viewer, e.g. `30deg 70deg auto`, or front, back, right, left, top, bottom or iso.
     #[wasm_bindgen(js_name = toPng)]
     pub fn to_png(&self, width: u32, height: u32, orbit: &str) -> Result<Vec<u8>, JsError> {
         let options = RenderOptions { width, height, ..self.look.clone() }.with_orbit(orbit).map_err(js)?;
         self.renderer.png(&options).map_err(js)
+    }
+
+    /// Several views in one PNG, separated by commas, such as `iso,front,right,top`. The size is that of each.
+    #[wasm_bindgen(js_name = toSheet)]
+    pub fn to_sheet(&self, width: u32, height: u32, views: &str) -> Result<Vec<u8>, JsError> {
+        let options = RenderOptions { width, height, ..self.look.clone() };
+        self.renderer.sheet_png(&options, &views.split(',').map(str::trim).collect::<Vec<_>>()).map_err(js)
+    }
+
+    /// An animated PNG of one full turn.
+    #[wasm_bindgen(js_name = toTurntable)]
+    pub fn to_turntable(
+        &self,
+        width: u32,
+        height: u32,
+        orbit: &str,
+        frames: u32,
+        seconds: f32,
+    ) -> Result<Vec<u8>, JsError> {
+        let options = RenderOptions { width, height, ..self.look.clone() }.with_orbit(orbit).map_err(js)?;
+        self.renderer.turntable_png(&options, Turntable { frames, seconds }).map_err(js)
     }
 
     /// Raw RGBA for a canvas. `samples` per axis: 1 is quick enough to follow a drag, 3 is what `toPng` uses.

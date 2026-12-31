@@ -42,6 +42,9 @@ async function open(request: Request & { type: 'open' }): Promise<void> {
     result: {
       name: request.name,
       size: [...model.size],
+      area: model.area,
+      volume: model.volume,
+      watertight: model.watertight,
       sourceTriangles: model.sourceTriangles,
       triangles: model.triangles,
       sourceBytes: request.file.size,
@@ -68,8 +71,15 @@ async function handle(request: Request): Promise<void> {
     const bytes = model.toGlb(true) as Uint8Array<ArrayBuffer>;
     answer({ type: 'file', bytes, extension: 'glb', mime: 'model/gltf-binary' });
   } else {
-    const bytes = model.toPng(request.width, request.height, request.orbit) as Uint8Array<ArrayBuffer>;
-    answer({ type: 'file', bytes, extension: 'png', mime: 'image/png' });
+    const { type, width, height, orbit } = request;
+    const bytes =
+      type === 'sheet'
+        ? model.toSheet(width, height, 'iso,front,right,top')
+        : type === 'turntable'
+          ? model.toTurntable(width, height, orbit, 48, 4)
+          : model.toPng(width, height, orbit);
+    const extension = type === 'png' ? type : `${type}.png`;
+    answer({ type: 'file', bytes: bytes as Uint8Array<ArrayBuffer>, extension, mime: 'image/png' });
   }
 }
 

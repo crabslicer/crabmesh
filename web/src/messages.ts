@@ -11,11 +11,15 @@ export type Request =
   | { type: 'look'; look: Look }
   | { type: 'draw'; width: number; height: number; orbit: string; samples: number }
   | { type: 'glb' }
-  | { type: 'png'; width: number; height: number; orbit: string };
+  | { type: 'png' | 'sheet' | 'turntable'; width: number; height: number; orbit: string };
 
 export interface Converted {
   name: string;
   size: number[];
+  area: number;
+  /** Only a watertight model has one. */
+  volume?: number;
+  watertight: boolean;
   sourceTriangles: number;
   triangles: number;
   sourceBytes: number;

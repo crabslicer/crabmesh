@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::{
-    Material, Model, Part, Result, err,
+    Facts, Material, Model, Part, Result, err,
     model::{srgb_to_linear, usable},
 };
 
@@ -75,8 +75,9 @@ pub fn parse(bytes: &[u8], mtl: Option<&[u8]>) -> Result<Model> {
         }
     }
     let parts: Vec<Part> = parts.into_iter().map(Builder::finish).collect();
-    let source_triangles = parts.iter().map(|p| p.indices.len() / 3).sum();
-    Ok(Model { parts, materials, source_triangles })
+    let mut model = Model { parts, materials, facts: Facts::default() };
+    model.facts = Facts::of(&model);
+    Ok(model)
 }
 
 struct Builder {

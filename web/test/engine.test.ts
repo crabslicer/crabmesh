@@ -102,6 +102,32 @@ describe('Model', () => {
     model.free();
   });
 
+  test('knows the original, also after simplifying', async () => {
+    const reader = new StlReader(true);
+    reader.push(await bytesOf(SAMPLES.gear.make()));
+    const gear = reader.finish(false);
+    expect(gear.triangles).toBeLessThan(gear.sourceTriangles);
+    expect(gear.watertight).toBe(true);
+    expect(gear.volume).toBeCloseTo(52_839, 0);
+    expect(gear.area).toBeCloseTo(13_720.5, 0);
+    gear.free();
+
+    const open = new Model(OBJ, 'part.obj', undefined, false, true);
+    expect([open.area, open.volume, open.watertight]).toEqual([1, undefined, false]);
+    open.free();
+  });
+
+  test('draws sheets and turntables', () => {
+    const model = new Model(OBJ, 'part.obj', undefined, false, true);
+    const width = (png: Uint8Array) => new DataView(png.buffer, png.byteOffset).getUint32(16);
+    expect(width(model.toSheet(40, 30, 'iso,front,right,top'))).toBe(80);
+    const turn = model.toTurntable(40, 30, '0deg 75deg auto', 3, 1);
+    expect(width(turn)).toBe(40);
+    expect(textOf(turn, 0, 100)).toContain('acTL');
+    expect(() => model.toSheet(40, 30, 'sideways')).toThrow('camera orbit');
+    model.free();
+  });
+
   test('refuses other formats', () => {
     expect(() => new Model(OBJ, 'part.step', undefined, false, true)).toThrow("unsupported format 'step'");
   });

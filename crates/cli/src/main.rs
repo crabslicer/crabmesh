@@ -1,13 +1,15 @@
 use std::io::{Read, Write};
 use std::process::ExitCode;
 
-use crabmesh::{Format, Model, RenderOptions, Simplify, glb, parse, render_png, stl};
+use crabmesh::{Format, Model, Facts, RenderOptions, Renderer, Simplify, Turntable, glb, parse, render_png, stl};
 
 const HELP: &str = "\
 Convert STL/OBJ to GLB and render thumbnails.
 
   crabmesh convert <in.stl|in.obj> <out.glb> [options]
   crabmesh thumbnail <in.stl|in.obj|in.glb> <out.png> [options]
+  crabmesh turntable <in.stl|in.obj|in.glb> <out.png> [options]
+  crabmesh info <in.stl|in.obj|in.glb> [--json]
 
 Use - for stdin or stdout; stdin also needs --format.
 
@@ -18,7 +20,12 @@ Use - for stdin or stdout; stdin also needs --format.
   --simplify auto|none|<ratio>   convert: how many triangles to keep (default auto)
   --plain                convert: no meshopt compression, for readers that lack it
   --size <W>x<H>         picture size (default 800x600)
-  --orbit <orbit>        camera, as in model-viewer (default '0deg 75deg auto')
+  --orbit <orbit>        camera, as in model-viewer (default '0deg 75deg auto'), or one of
+                         front, back, right, left, top, bottom, iso
+  --views <a,b,...>      thumbnail: several of these in one picture, each of --size
+  --frames <n>           turntable: pictures in one turn (default 48)
+  --seconds <s>          turntable: time for one turn (default 4)
+  --json                 info: for other programs
   --style solid|edges|mesh   edges outlines corners, mesh every triangle (default solid)
   --color <#rrggbb>      colour for models that have none, such as STL
   --smooth               shade curved surfaces as curved
@@ -58,6 +65,7 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
     let (mut format, mut mtl, mut picture) = (None, None, None);
     let (mut z_up, mut simplify, mut compress) = (false, Simplify::Auto, true);
     let mut render = RenderOptions::default();
+    let (mut views, mut turn, mut as_json) = (None, Turntable::default(), false);
 
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
@@ -67,6 +75,10 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             "--mtl" => mtl = Some(read(&value()?)?),
             "--thumbnail" => picture = Some(value()?),
             "--plain" => compress = false,
+            "--views" => views = Some(value()?),
+            "--frames" => turn.frames = number(&arg, &value()?)?,
+            "--seconds" => turn.seconds = number(&arg, &value()?)?,
+            "--json" => as_json = true,
             "--style" => render.style = value()?.parse()?,
             "--color" => render = render.with_color(&value()?)?,
             "--smooth" => render.smooth = true,
@@ -99,8 +111,10 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             _ => files.push(arg),
         }
     }
-    let [command, input, output] = &files[..] else {
-        return Err(bad("expected a command, an input and an output; see --help".into()));
+    let (command, input, output) = match &files[..] {
+        [command, input] if command == "info" => (command, input, ""),
+        [command, input, output] if command != "info" => (command, input, output.as_str()),
+        _ => return Err(bad("expected a command, an input and an output; see --help".into())),
     };
 
     let load = || -> Result<Model, Failure> {
@@ -118,7 +132,7 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
     match command.as_str() {
         "convert" => {
             let mut model = load()?;
-            let before = model.source_triangles;
+            let before = model.facts.triangles;
             model.optimize(simplify);
             let file = glb::write(&model, compress);
             write(output, &file)?;
@@ -127,17 +141,62 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             }
             eprintln!("{before} -> {} triangles, {} bytes", model.triangle_count(), file.len());
         }
-        "thumbnail" => write(output, &render_png(&load()?, &render)?)?,
+        "thumbnail" => {
+            let model = load()?;
+            let renderer = Renderer::new(&model);
+            let picture = match &views {
+                Some(views) => renderer.sheet_png(&render, &views.split(',').map(str::trim).collect::<Vec<_>>()),
+                None => renderer.png(&render),
+            };
+            write(output, &picture?)?;
+        }
+        "turntable" => write(output, &Renderer::new(&load()?).turntable_png(&render, turn)?)?,
+        "info" => {
+            let format = format.map_or_else(|| Format::from_name(input), Ok)?;
+            let mut facts = if format == Format::Stl {
+                feed_stl(input, stl::Reader::facts_only())?.finish_facts()?
+            } else {
+                parse(&read(input)?, format, None)?.facts
+            };
+            if z_up {
+                facts.size.swap(1, 2);
+            }
+            write("-", describe(&facts, as_json).as_bytes())?;
+        }
         other => return Err(bad(format!("unknown command '{other}'; see --help"))),
     }
     Ok(())
 }
 
+fn number<T: std::str::FromStr>(option: &str, text: &str) -> Result<T, Failure> {
+    text.parse().map_err(|_| Failure::Input(format!("{option} must be a number, not '{text}'")))
+}
+
+fn describe(facts: &Facts, as_json: bool) -> String {
+    let Facts { triangles, size: [x, y, z], area, volume, watertight } = *facts;
+    if as_json {
+        let volume = volume.map_or("null".into(), |v| v.to_string());
+        return format!(
+            "{{\"triangles\":{triangles},\"size\":[{x},{y},{z}],\"area\":{area},\"volume\":{volume},\"watertight\":{watertight}}}\n"
+        );
+    }
+    let volume = volume.map_or("unknown, since it is not watertight".into(), |v| format!("{v:.2}"));
+    let watertight = if watertight { "yes" } else { "no" };
+    format!(
+        "Triangles   {triangles}\nSize        {x:.2} x {y:.2} x {z:.2}\nArea        {area:.2}\nVolume      {volume}\nWatertight  {watertight}\n"
+    )
+}
+
 fn read_stl(path: &str, simplify: Simplify) -> Result<Model, Failure> {
+    let mut model = feed_stl(path, stl::Reader::new(simplify))?.finish()?;
+    model.center();
+    Ok(model)
+}
+
+fn feed_stl(path: &str, mut reader: stl::Reader) -> Result<stl::Reader, Failure> {
     let failed = |e| Failure::Io(format!("could not read {path}: {e}"));
     let mut file: Box<dyn Read> =
         if path == "-" { Box::new(std::io::stdin()) } else { Box::new(std::fs::File::open(path).map_err(failed)?) };
-    let mut reader = stl::Reader::new(simplify);
     let mut buffer = vec![0; 1 << 16];
     loop {
         match file.read(&mut buffer).map_err(failed)? {
@@ -145,9 +204,7 @@ fn read_stl(path: &str, simplify: Simplify) -> Result<Model, Failure> {
             n => reader.push(&buffer[..n])?,
         }
     }
-    let mut model = reader.finish()?;
-    model.center();
-    Ok(model)
+    Ok(reader)
 }
 
 fn read(path: &str) -> Result<Vec<u8>, Failure> {
