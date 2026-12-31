@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 224" role="img" aria-label="CrabMesh: a crab with a shell of triangles">
+  <g fill="#e2562c">
+    <!-- Claws: discs with a slice taken out -->
+    <path d="M46 58 40 20A38 38 0 1 0 79 40Z"/>
+    <path d="M210 58 216 20A38 38 0 1 1 177 40Z"/>
+    <!-- Eyes -->
+    <circle cx="108" cy="82" r="10"/>
+    <circle cx="148" cy="82" r="10"/>
+    <!-- The shell, triangle by triangle -->
+    <g stroke="#e2562c" stroke-width="8" stroke-linejoin="round">
+      <path d="M128.0 141.3 98.6 108.5 157.4 108.5Z"/>
+      <path d="M142.6 144.5 171.9 111.9 199.9 144.5Z"/>
+      <path d="M142.6 157.5 199.9 157.5 171.9 190.1Z"/>
+      <path d="M128.0 160.7 157.4 193.5 98.6 193.5Z"/>
+      <path d="M113.4 157.5 84.1 190.1 56.1 157.5Z"/>
+      <path d="M113.4 144.5 56.1 144.5 84.1 111.9Z"/>
+    </g>
+  </g>
+  <!-- Arms -->
+  <path d="M42 90C42 112 54 126 76 132M214 90C214 112 202 126 180 132" fill="none" stroke="#e2562c" stroke-width="14" stroke-linecap="round"/>
+</svg>
