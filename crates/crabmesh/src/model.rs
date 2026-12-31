@@ -16,6 +16,13 @@ impl Default for Material {
     }
 }
 
+impl Material {
+    /// Plain white without a name is how files without materials arrive. Pictures may give it another colour.
+    pub fn is_plain(&self) -> bool {
+        self.name.is_empty() && self.color == [1.0; 4]
+    }
+}
+
 /// Triangles that share one material.
 #[derive(Debug, Clone, Default)]
 pub struct Part {
@@ -41,6 +48,11 @@ impl Model {
 
     pub fn vertex_count(&self) -> usize {
         self.parts.iter().map(|p| p.positions.len()).sum()
+    }
+
+    /// Whether any of it lacks a colour of its own, so that `RenderOptions::color` makes a difference.
+    pub fn takes_color(&self) -> bool {
+        self.parts.iter().any(|p| self.materials[p.material].is_plain())
     }
 
     pub fn bounds(&self) -> ([f32; 3], [f32; 3]) {

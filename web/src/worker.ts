@@ -46,6 +46,7 @@ async function open(request: Request & { type: 'open' }): Promise<void> {
       area: model.area,
       volume: model.volume,
       watertight: model.watertight,
+      takesColor: model.takesColor,
       sourceTriangles: model.sourceTriangles,
       triangles: model.triangles,
       sourceBytes: request.file.size,

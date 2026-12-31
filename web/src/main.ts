@@ -128,6 +128,8 @@ function showFacts(result: Converted): void {
     element(selector).textContent = text;
   }
 
+  colorInput.disabled = !result.takesColor;
+  colorInput.title = result.takesColor ? 'For models without colours of their own' : 'This model has its own colours';
   setState('ready', `Converted in ${number.format(Math.max(1, Math.round(result.milliseconds)))} ms, on this computer.`);
 }
 

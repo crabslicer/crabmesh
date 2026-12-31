@@ -22,6 +22,8 @@ export interface Converted {
   /** Only a watertight model has one. */
   volume?: number;
   watertight: boolean;
+  /** Whether the colour in `Look` makes a difference. */
+  takesColor: boolean;
   sourceTriangles: number;
   triangles: number;
   sourceBytes: number;

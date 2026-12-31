@@ -86,11 +86,13 @@ describe('Model', () => {
   test('reads OBJ with its materials, and can turn it upright', () => {
     const flat = new Model(OBJ, 'part.OBJ', MTL, false, true);
     expect([...flat.size]).toEqual([1, 2, 0]);
+    expect(flat.takesColor).toBe(false);
     expect(new TextDecoder().decode(flat.toGlb(false))).toContain('"name":"red"');
     flat.free();
 
     const turned = new Model(OBJ, 'part.obj', undefined, true, true);
     expect([...turned.size]).toEqual([1, 0, 2]);
+    expect(turned.takesColor).toBe(true);
     turned.free();
   });
 

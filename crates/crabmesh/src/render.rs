@@ -312,10 +312,9 @@ fn encode(
     Ok(out)
 }
 
-/// Only plain white without a name is up for colouring: that is how a file without materials arrives.
 fn tint(material: &Material, color: Option<V3>) -> Material {
     let mut material = material.clone();
-    if let Some([r, g, b]) = color.filter(|_| material.name.is_empty() && material.color == [1.0; 4]) {
+    if let Some([r, g, b]) = color.filter(|_| material.is_plain()) {
         material.color = [r, g, b, 1.0];
     }
     material

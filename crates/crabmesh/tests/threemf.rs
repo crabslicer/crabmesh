@@ -224,6 +224,9 @@ fn colours_come_from_the_triangle_or_else_the_object() {
     assert_eq!(find([0.0, 0.0, 1.0, 0.5]), Some((4, "Glass")));
     assert_eq!(find([0.0, 1.0, 0.0, 1.0]), Some((2, "")));
     assert_eq!(find([1.0; 4]), Some((14, "")), "two without a known colour, and the plain box");
+    assert!(m.takes_color(), "the plain box does");
+    let red = read(&model("", &resources, "<item objectid=\"1\"/>").replace(" pid=\"77\" p1=\"0\"", "")).unwrap();
+    assert!(!red.takes_color());
     assert!(m.facts.watertight, "splitting by colour opens no seams");
 
     let bad = "<basematerials id=\"5\"><base name=\"x\" displaycolor=\"red\"/></basematerials>";

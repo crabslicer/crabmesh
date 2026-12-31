@@ -82,6 +82,12 @@ impl JsModel {
         self.renderer.model().facts.watertight
     }
 
+    /// Whether any of it lacks a colour of its own, so that the one in `setLook` makes a difference.
+    #[wasm_bindgen(getter, js_name = takesColor)]
+    pub fn takes_color(&self) -> bool {
+        self.renderer.model().takes_color()
+    }
+
     #[wasm_bindgen(js_name = toGlb)]
     pub fn to_glb(&self, compress: bool) -> Vec<u8> {
         glb::write(self.renderer.model(), compress)
