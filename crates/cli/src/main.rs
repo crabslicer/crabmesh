@@ -1,4 +1,5 @@
 use std::io::{Read, Write};
+use std::path::{Component, Path};
 use std::process::ExitCode;
 
 use crabmesh::{Format, Facts, Model, Reader, RenderOptions, Renderer, Simplify, Turntable, glb, render_png};
@@ -14,7 +15,7 @@ Convert STL/OBJ/3MF to GLB and render thumbnails.
 Use - for stdin or stdout; stdin also needs --format.
 
   --format stl|obj|3mf|glb   input format, when the name doesn't say
-  --mtl <file>           materials for an OBJ
+  --mtl <file>           materials for an OBJ, and its images from the same folder or below
   --up y|z               which axis points up in the input (default z for 3MF, otherwise y: leave it
                          as it is)
   --thumbnail <out.png>  convert: also render a picture
@@ -73,7 +74,10 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
         let mut value = || args.next().ok_or_else(|| Failure::Input(format!("{arg} needs a value")));
         match arg.as_str() {
             "--format" => format = Some(Format::from_name(&value()?)?),
-            "--mtl" => mtl = Some(read(&value()?)?),
+            "--mtl" => {
+                let path = value()?;
+                mtl = Some((read(&path)?, path));
+            }
             "--thumbnail" => picture = Some(value()?),
             "--plain" => compress = false,
             "--views" => views = Some(value()?),
@@ -126,7 +130,11 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
     let load = || -> Result<Model, Failure> {
         let (format, z_up) = kind()?;
         let simplify = if command == "convert" { simplify } else { Simplify::None };
-        let mut model = feed(input, Reader::new(format, simplify, mtl.as_deref()))?.finish()?;
+        let mut reader = Reader::new(format, simplify, mtl.as_ref().map(|(bytes, _)| &bytes[..]));
+        if let Some((_, path)) = &mtl {
+            add_images(&mut reader, Path::new(path));
+        }
+        let mut model = feed(input, reader)?.finish()?;
         if z_up {
             model.z_up_to_y_up();
         }
@@ -204,6 +212,27 @@ fn feed(path: &str, mut reader: Reader) -> Result<Reader, Failure> {
         }
     }
     Ok(reader)
+}
+
+/// The MTL may come from a stranger, so it can't name files elsewhere. Those are looked for next to it instead, since
+/// many programs write where the image was on the computer that it was made on.
+fn add_images(reader: &mut Reader, mtl: &Path) {
+    let folder = mtl.parent().unwrap_or(Path::new(""));
+    for name in reader.images() {
+        let path = name.replace('\\', "/");
+        let inside = Path::new(&path).components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+        let file = path.rsplit('/').next().unwrap_or("");
+        let places = [inside.then_some(path.as_str()), Some(file).filter(|f| !matches!(*f, "" | "." | ".."))];
+        let found = places.into_iter().flatten().find_map(|place| std::fs::read(folder.join(place)).ok());
+        match found {
+            None => eprintln!("crabmesh: left out the image '{name}', which is not next to the MTL"),
+            Some(data) => {
+                if !reader.add_image(&name, data) {
+                    eprintln!("crabmesh: left out the image '{name}', which is not a PNG or JPEG");
+                }
+            }
+        }
+    }
 }
 
 fn read(path: &str) -> Result<Vec<u8>, Failure> {

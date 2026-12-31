@@ -157,6 +157,19 @@ impl JsReader {
         Ok(Self { reader: Reader::new(format, simplify, mtl.as_deref()), format, simplify })
     }
 
+    /// The images that the MTL of an OBJ names, as it writes them.
+    #[wasm_bindgen(getter)]
+    pub fn images(&self) -> Vec<String> {
+        self.reader.images()
+    }
+
+    /// Gives it one of those, at any time before `finish`. The name of the file is enough. Returns whether it was
+    /// wanted, and is a PNG or JPEG.
+    #[wasm_bindgen(js_name = addImage)]
+    pub fn add_image(&mut self, name: &str, bytes: Vec<u8>) -> bool {
+        self.reader.add_image(name, bytes)
+    }
+
     pub fn push(&mut self, bytes: &[u8]) -> Result<(), JsError> {
         self.reader.push(bytes).map_err(js)
     }

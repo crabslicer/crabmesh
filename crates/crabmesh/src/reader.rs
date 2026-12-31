@@ -45,6 +45,18 @@ impl Reader {
         })
     }
 
+    /// The images that the MTL of an OBJ names, as it writes them. Their files are for you to find: a name may lead
+    /// anywhere on the computer, so think twice before opening it as it is.
+    pub fn images(&self) -> Vec<String> {
+        if let Kind::Obj(reader) = &self.0 { reader.images() } else { Vec::new() }
+    }
+
+    /// Gives it one of those, at any time before `finish`. The name of the file is enough. Returns whether it was
+    /// wanted, and is a PNG or JPEG; without it, the model gets the material's plain colour.
+    pub fn add_image(&mut self, name: &str, data: Vec<u8>) -> bool {
+        if let Kind::Obj(reader) = &mut self.0 { reader.add_image(name, data) } else { false }
+    }
+
     pub fn push(&mut self, piece: &[u8]) -> Result<()> {
         match &mut self.0 {
             Kind::Stl(reader) => reader.push(piece)?,

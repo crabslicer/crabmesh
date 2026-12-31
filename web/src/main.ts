@@ -31,7 +31,7 @@ const view = new View(element('#view'), send, (orbit) => {
   element('#orbit').textContent = orbit;
 });
 
-let source: { name: string; file: Blob; mtl?: Blob } | undefined;
+let source: { name: string; file: Blob; mtl?: Blob; images?: File[] } | undefined;
 let job = 0;
 
 function setState(state: 'busy' | 'ready' | 'failed', text: string): void {
@@ -65,7 +65,12 @@ function openFiles(files: File[]): void {
   }
 
   sampleSelect.value = '';
-  source = { name: model.name, file: model, mtl: files.find((file) => /\.mtl$/i.test(file.name)) };
+  source = {
+    name: model.name,
+    file: model,
+    mtl: files.find((file) => /\.mtl$/i.test(file.name)),
+    images: files.filter((file) => /\.(png|jpe?g)$/i.test(file.name)),
+  };
   convert();
 }
 

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::hash::Hash;
 
 use meshopt_rs::simplify::{SimplificationOptions, simplify, simplify_with_attributes};
 use meshopt_rs::vertex::Vertex;
@@ -25,6 +26,57 @@ impl Vertex<3> for Shaded {
     fn attrs(&self) -> [f32; 3] {
         self.1
     }
+}
+
+/// Normal, colour roughly as the eye sees it, and place on the texture.
+struct Detailed([f32; 3], [f32; 8]);
+
+impl Vertex<8> for Detailed {
+    fn pos(&self) -> [f32; 3] {
+        self.0
+    }
+    fn attrs(&self) -> [f32; 8] {
+        self.1
+    }
+}
+
+/// How much the surface counts for: that a texture moves by 1% of its size is as bad as that a colour changes by 10%.
+const SHADING: f32 = 0.5;
+const COLOR: f32 = 0.5;
+const TEXTURE: f32 = 5.0;
+
+/// The triangles that are left. `rough` is for the first pass over a part of the model, which hardly moves the surface:
+/// it leaves normals to the last pass, and is no stricter about colours than that one is.
+pub(crate) fn simplified(
+    part: &Part,
+    goal: usize,
+    error: f32,
+    options: SimplificationOptions,
+    rough: bool,
+) -> Vec<u32> {
+    let mut out = vec![0; part.indices.len()];
+    let normals = part.normals.as_ref().filter(|_| !rough);
+    let len = if part.colors.is_some() || part.uvs.is_some() {
+        let vertices: Vec<_> = (0..part.positions.len())
+            .map(|i| {
+                let v = part.vertex(i);
+                let [r, g, b, _] = v.color.map(|c| (c as f32 / 65535.0).sqrt());
+                let [x, y, z] = v.normal;
+                Detailed(v.position, [x, y, z, r, g, b, v.uv[0], v.uv[1]])
+            })
+            .collect();
+        let less = if rough { 0.05 } else { 1.0 };
+        let [n, c, t] = [if rough { 0.0 } else { SHADING }, COLOR * less, TEXTURE * less];
+        let weights = [n, n, n, c, c, c, t, t];
+        simplify_with_attributes(&mut out, &part.indices, &vertices, &weights, None, goal, error, options, None)
+    } else if let Some(normals) = normals {
+        let vertices: Vec<_> = part.positions.iter().zip(normals).map(|(p, n)| Shaded(*p, *n)).collect();
+        simplify_with_attributes(&mut out, &part.indices, &vertices, &[SHADING; 3], None, goal, error, options, None)
+    } else {
+        simplify(&mut out, &part.indices, &part.positions, goal, error, options, None)
+    };
+    out.truncate(len);
+    out
 }
 
 impl Model {
@@ -54,17 +106,7 @@ impl Model {
             let left = if part.lattice { 1.0 } else { left };
             if let Some((ratio, error)) = target.filter(|_| !part.lattice || matches!(level, Simplify::To { .. })) {
                 let goal = ((part.indices.len() as f32 / 3.0 * ratio * left) as usize * 3).min(part.indices.len());
-                let mut out = vec![0; part.indices.len()];
-                let len = match &part.normals {
-                    None => simplify(&mut out, &part.indices, &part.positions, goal, error, options, None),
-                    Some(normals) => {
-                        let vertices: Vec<_> = part.positions.iter().zip(normals).map(|(p, n)| Shaded(*p, *n)).collect();
-                        simplify_with_attributes(
-                            &mut out, &part.indices, &vertices, &[0.5; 3], None, goal, error, options, None,
-                        )
-                    }
-                };
-                out.truncate(len);
+                let out = simplified(part, goal, error, options, false);
                 // A tiny part can collapse entirely; better to keep it as it was.
                 if !out.is_empty() {
                     part.indices = out;
@@ -78,27 +120,42 @@ impl Model {
 
 /// Merge identical vertices, and drop the triangles that collapses.
 pub(crate) fn weld(part: &mut Part) {
-    // Adding zero turns -0.0 into 0.0, which are equal but have different bits.
-    let bits = |v: [f32; 3]| v.map(|c| (c + 0.0).to_bits());
+    // Most have few of these, and there can be millions: the table should hold no more than it must.
+    if part.colors.is_some() || part.uvs.is_some() {
+        weld_by(part, |v| (bits(v.position), bits(v.normal), v.color, bits(v.uv)));
+    } else if part.normals.is_some() {
+        weld_by(part, |v| (bits(v.position), bits(v.normal)));
+    } else {
+        weld_by(part, |v| bits(v.position));
+    }
+}
+
+/// Adding zero turns -0.0 into 0.0, which are equal but have different bits.
+fn bits<const N: usize>(v: [f32; N]) -> [u32; N] {
+    v.map(|c| (c + 0.0).to_bits())
+}
+
+fn weld_by<K: Hash + Eq>(part: &mut Part, key: impl Fn(crate::model::Vertex) -> K) {
     let mut seen = HashMap::with_capacity(part.positions.len() / 4);
     let mut remap = Vec::with_capacity(part.positions.len());
     let mut kept = 0;
     for i in 0..part.positions.len() {
-        let key = (bits(part.positions[i]), part.normals.as_ref().map(|n| bits(n[i])));
-        let index = *seen.entry(key).or_insert(kept);
+        let index = *seen.entry(key(part.vertex(i))).or_insert(kept);
         if index == kept {
-            part.positions[kept as usize] = part.positions[i];
-            if let Some(n) = &mut part.normals {
-                n[kept as usize] = n[i];
-            }
+            let to = kept as usize;
+            part.positions[to] = part.positions[i];
+            part.normals.iter_mut().for_each(|n| n[to] = n[i]);
+            part.colors.iter_mut().for_each(|c| c[to] = c[i]);
+            part.uvs.iter_mut().for_each(|u| u[to] = u[i]);
             kept += 1;
         }
         remap.push(index);
     }
-    part.positions.truncate(kept as usize);
-    if let Some(n) = &mut part.normals {
-        n.truncate(kept as usize);
-    }
+    let kept = kept as usize;
+    part.positions.truncate(kept);
+    part.normals.iter_mut().for_each(|n| n.truncate(kept));
+    part.colors.iter_mut().for_each(|c| c.truncate(kept));
+    part.uvs.iter_mut().for_each(|u| u.truncate(kept));
     let p = &part.positions;
     part.indices = part
         .indices
@@ -118,16 +175,19 @@ fn reorder(part: &mut Part) {
     optimize_vertex_cache_strip(&mut ordered, &part.indices, part.positions.len());
     let mut remap = vec![u32::MAX; part.positions.len()];
     let used = optimize_vertex_fetch_remap(&mut remap, &ordered);
-    let apply = |old: &[[f32; 3]]| {
-        let mut new = vec![[0.0; 3]; used];
-        for (v, &to) in old.iter().zip(&remap) {
-            if to != u32::MAX {
-                new[to as usize] = *v;
-            }
-        }
-        new
-    };
-    part.positions = apply(&part.positions);
-    part.normals = part.normals.as_deref().map(apply);
+    part.positions = moved(&part.positions, &remap, used);
+    part.normals = part.normals.as_ref().map(|n| moved(n, &remap, used));
+    part.colors = part.colors.as_ref().map(|c| moved(c, &remap, used));
+    part.uvs = part.uvs.as_ref().map(|u| moved(u, &remap, used));
     part.indices = ordered.iter().map(|&i| remap[i as usize]).collect();
+}
+
+fn moved<T: Copy + Default>(old: &[T], remap: &[u32], used: usize) -> Vec<T> {
+    let mut new = vec![T::default(); used];
+    for (v, &to) in old.iter().zip(remap) {
+        if to != u32::MAX {
+            new[to as usize] = *v;
+        }
+    }
+    new
 }

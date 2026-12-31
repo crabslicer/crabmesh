@@ -80,6 +80,10 @@ struct Ring {
 }
 
 impl Lattice {
+    pub fn materials(&self) -> impl Iterator<Item = u32> {
+        self.beams.iter().map(|b| b.material).chain(self.balls.iter().map(|b| b.material))
+    }
+
     /// Hands over each rod and ball as a shape, with its material.
     pub fn build(&self, positions: &[[f32; 3]], clip: Option<&Solid>, detail: Detail, mut each: impl FnMut(u32, &Shape)) {
         let inside = self.clip.is_none_or(|(_, inside)| inside);

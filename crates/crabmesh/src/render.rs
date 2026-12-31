@@ -7,6 +7,7 @@ use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use crate::surface::{self, Edge};
+use crate::texture::Image;
 use crate::{Error, Material, Model, Result, err, model::srgb_to_linear};
 
 pub(crate) type V3 = [f32; 3];
@@ -154,6 +155,8 @@ pub struct Renderer<'m> {
     shadow: OnceLock<Shadow>,
     edges: OnceLock<Vec<Edge>>,
     normals: OnceLock<Vec<[V3; 3]>>,
+    /// One for each texture, or nothing where it can't be read after all.
+    images: OnceLock<Vec<Option<Image>>>,
 }
 
 impl Renderer<'static> {
@@ -168,7 +171,13 @@ impl<'m> Renderer<'m> {
     }
 
     fn with(model: Cow<'m, Model>) -> Self {
-        Self { model, shadow: OnceLock::new(), edges: OnceLock::new(), normals: OnceLock::new() }
+        Self {
+            model,
+            shadow: OnceLock::new(),
+            edges: OnceLock::new(),
+            normals: OnceLock::new(),
+            images: OnceLock::new(),
+        }
     }
 
     pub fn model(&self) -> &Model {
@@ -242,13 +251,18 @@ impl<'m> Renderer<'m> {
                 })
                 .collect(),
             camera: &camera,
-            materials: model.materials.iter().map(|m| tint(m, o.color)).collect(),
+            looks: model
+                .parts
+                .iter()
+                .map(|p| Look::new(&model.materials[p.material], o.color.filter(|_| p.is_plain(&model.materials))))
+                .collect(),
+            images: self.images.get_or_init(|| Image::all(&model.textures)),
             normals: o.smooth.then(|| &self.normals.get_or_init(|| surface::smooth_normals(model))[..]),
             display: Display::new(),
         };
         let lines = (o.style != Style::Solid).then(|| {
             let edges = self.edges.get_or_init(|| surface::edges(model));
-            Lines::new(edges, o, &camera, &visible, w, h, &paint.materials)
+            Lines::new(edges, o, &camera, &visible, w, h, &paint.looks)
         });
 
         let count = (samples * samples) as f32;
@@ -320,12 +334,24 @@ fn encode(
     Ok(out)
 }
 
-fn tint(material: &Material, color: Option<V3>) -> Material {
-    let mut material = material.clone();
-    if let Some([r, g, b]) = color.filter(|_| material.is_plain()) {
-        material.color = [r, g, b, 1.0];
+/// What light needs to know of a surface.
+#[derive(Clone, Copy)]
+struct Look {
+    color: [f32; 4],
+    metallic: f32,
+    roughness: f32,
+    texture: Option<usize>,
+}
+
+impl Look {
+    fn new(m: &Material, color: Option<V3>) -> Self {
+        let color = color.map_or(m.color, |[r, g, b]| [r, g, b, 1.0]);
+        Self { color, metallic: m.metallic, roughness: m.roughness, texture: m.texture }
     }
-    material
+
+    fn times(self, by: [f32; 4]) -> Self {
+        Self { color: std::array::from_fn(|i| self.color[i] * by[i]), ..self }
+    }
 }
 
 /// The samples that a line covers.
@@ -343,7 +369,7 @@ impl Lines {
         visible: &[(f32, u32)],
         w: usize,
         h: usize,
-        materials: &[Material],
+        looks: &[Look],
     ) -> Self {
         let drawn = || edges.iter().filter(|e| e.sharp || o.style == Style::Mesh);
         // Lines keep their weight whatever the size of the picture.
@@ -382,7 +408,7 @@ impl Lines {
             Style::Mesh => ((length / count.max(1) as f64) as f32 / pixel / 14.0).clamp(0.12, 0.75),
             _ => 0.9,
         };
-        let light = materials.iter().map(|m| m.color[0] * 0.2 + m.color[1] * 0.7 + m.color[2] * 0.1);
+        let light = looks.iter().map(|m| m.color[0] * 0.2 + m.color[1] * 0.7 + m.color[2] * 0.1);
         let dark_model = light.fold(0.0, f32::max) < 0.06;
         Self { mask, color: if dark_model { [0.85; 3] } else { [0.10, 0.13, 0.12] }, opacity }
     }
@@ -395,6 +421,8 @@ struct Camera {
     forward: V3,
     /// Pixels per unit at distance 1.
     focal: f32,
+    /// How wide one pixel of the picture is at distance 1.
+    pixel: f32,
     center: [f32; 2],
     radius: f32,
 }
@@ -423,6 +451,7 @@ impl Camera {
             up: cross(back, right),
             forward: scale(back, -1.0),
             focal,
+            pixel: o.supersample as f32 / focal,
             center: [w / 2.0, h / 2.0],
             radius,
         }
@@ -508,7 +537,9 @@ struct Paint<'a> {
     /// How many triangles there are up to the end of each part.
     ends: Vec<u32>,
     camera: &'a Camera,
-    materials: Vec<Material>,
+    /// One for each part.
+    looks: Vec<Look>,
+    images: &'a [Option<Image>],
     /// For all triangles across parts, when shading smoothly.
     normals: Option<&'a [[V3; 3]]>,
     display: Display,
@@ -527,20 +558,39 @@ impl Paint<'_> {
         let mut normal = scale(normalize(face), side);
         // The file's own normals know better than ours.
         let given = part.normals.as_ref().map(|n| corners.map(|i| n[i]));
-        if let Some([na, nb, nc]) = given.or_else(|| self.normals.map(|n| n[id as usize])) {
+        let normals = given.or_else(|| self.normals.map(|n| n[id as usize]));
+        let mut look = self.looks[which];
+        let image = look.texture.and_then(|t| self.images[t].as_ref()).zip(part.uvs.as_ref());
+        if normals.is_some() || part.colors.is_some() || image.is_some() {
             // Where the ray meets the triangle's plane, as barycentrics.
             let t = dot(sub(a, self.camera.eye), face) / dot(ray, face);
             let hit = add(self.camera.eye, scale(ray, t));
             let area = dot(face, face);
             let u = dot(cross(sub(c, b), sub(hit, b)), face) / area;
             let v = dot(cross(sub(a, c), sub(hit, c)), face) / area;
-            let smooth = add(add(scale(na, u), scale(nb, v)), scale(nc, 1.0 - u - v));
-            if dot(smooth, smooth) > 1e-6 {
-                normal = scale(normalize(smooth), side);
+            let shares = [u, v, 1.0 - u - v];
+            if let Some([na, nb, nc]) = normals {
+                let smooth = add(add(scale(na, u), scale(nb, v)), scale(nc, shares[2]));
+                if dot(smooth, smooth) > 1e-6 {
+                    normal = scale(normalize(smooth), side);
+                }
+            }
+            if let Some(colors) = &part.colors {
+                let sum = |i: usize| (0..3).map(|k| colors[corners[k]][i] as f32 / 65535.0 * shares[k]).sum::<f32>();
+                look = look.times([0, 1, 2, 3].map(|i| sum(i).clamp(0.0, 1.0)));
+            }
+            if let Some((image, uvs)) = image {
+                let [p, q, r] = corners.map(|i| uvs[i]);
+                let at = [0, 1].map(|i| p[i] * shares[0] + q[i] * shares[1] + r[i] * shares[2]);
+                // How much of the image one pixel covers. More of it when seen at an angle, though only one way:
+                // halfway is a fair compromise between blur and noise.
+                let covers = (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0]);
+                let facing = (dot(face, ray).abs() / area.sqrt()).max(0.05);
+                let spread = (covers.abs() * image.size() / area.sqrt() / facing).sqrt() * t.abs() * self.camera.pixel;
+                look = look.times(image.at(at, spread));
             }
         }
-        let material = &self.materials[part.material];
-        (tone_map(light(material, normal, ray), &self.display), material.color[3])
+        (tone_map(light(&look, normal, ray), &self.display), look.color[3])
     }
 }
 
@@ -565,7 +615,7 @@ fn falloff(x: f32) -> f32 {
     (0..8).fold(1.0 + x / 256.0, |v, _| v * v)
 }
 
-fn light(m: &Material, n: V3, ray: V3) -> V3 {
+fn light(m: &Look, n: V3, ray: V3) -> V3 {
     let facing = (-dot(n, ray)).clamp(0.0, 1.0);
     let mirror = sub(ray, scale(n, 2.0 * dot(ray, n)));
     let diffuse = studio(n, 1.0);

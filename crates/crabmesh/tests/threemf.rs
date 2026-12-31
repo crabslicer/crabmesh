@@ -19,15 +19,16 @@ enum Pack {
     Wide,
 }
 
-fn zip(files: &[(&str, &str)], pack: Pack) -> Vec<u8> {
+fn zip<C: AsRef<[u8]>>(files: &[(&str, C)], pack: Pack) -> Vec<u8> {
     let (mut out, mut directory) = (Vec::new(), Vec::new());
     for (name, content) in files {
+        let content = content.as_ref();
         let mut crc = Crc::new();
-        crc.update(content.as_bytes());
+        crc.update(content);
         let mut deflate = DeflateEncoder::new(Vec::new(), Compression::default());
-        deflate.write_all(content.as_bytes()).unwrap();
+        deflate.write_all(content).unwrap();
         let (method, data) =
-            if pack == Pack::Store { (0u16, content.as_bytes().to_vec()) } else { (8, deflate.finish().unwrap()) };
+            if pack == Pack::Store { (0u16, content.to_vec()) } else { (8, deflate.finish().unwrap()) };
         let sizes = [content.len() as u64, data.len() as u64, out.len() as u64];
         let narrow = |v: u64| if pack == Pack::Wide { u32::MAX } else { v as u32 }.to_le_bytes();
 
@@ -276,7 +277,111 @@ fn mixed_and_layered_colours() {
 }
 
 #[test]
-fn thousands_of_colours_become_a_palette() {
+fn colours_within_a_triangle() {
+    let resources = "<basematerials id=\"1\"><base name=\"A\" displaycolor=\"#FF0000\"/>\
+        <base name=\"B\" displaycolor=\"#0000FF\"/></basematerials>\
+        <m:colorgroup id=\"2\"><m:color color=\"#FF0000\"/><m:color color=\"#0000FF80\"/></m:colorgroup>";
+    let object = |extra: &str| {
+        let mesh = mesh([1.0; 3], |i| if i == 0 { extra.to_owned() } else { String::new() });
+        format!("{resources}<object id=\"9\">{mesh}</object>")
+    };
+    let blended = |extra: &str| {
+        let m = read(&model("", &object(extra), "<item objectid=\"9\"/>")).unwrap();
+        assert!(m.facts.watertight);
+        m.parts.iter().find_map(|p| p.colors.clone())
+    };
+    let full = u16::MAX;
+    assert_eq!(
+        blended(" pid=\"2\" p1=\"0\" p2=\"1\" p3=\"0\""),
+        Some(vec![[full, 0, 0, full], [0, 0, full, 32896], [full, 0, 0, full]])
+    );
+    assert_eq!(blended(" pid=\"2\" p1=\"1\""), None, "the same all over");
+    assert_eq!(blended(" pid=\"1\" p1=\"0\" p2=\"1\" p3=\"0\""), None, "printers can't blend materials");
+}
+
+const IMAGES: &str = "<m:texture2d id=\"1\" path=\"/3D/a.png\" contenttype=\"image/png\" tilestyleu=\"mirror\" tilestylev=\"clamp\"/>\
+    <m:texture2d id=\"2\" path=\"/3D/b.png\" contenttype=\"image/png\" filter=\"nearest\"/>\
+    <m:texture2d id=\"3\" path=\"/3D/missing.png\" contenttype=\"image/png\"/>\
+    <m:texture2dgroup id=\"11\" texid=\"1\"><m:tex2coord u=\"0\" v=\"0\"/><m:tex2coord u=\"1\" v=\"0.25\"/></m:texture2dgroup>\
+    <m:texture2dgroup id=\"12\" texid=\"2\"><m:tex2coord u=\"0\" v=\"0\"/><m:tex2coord u=\"1\" v=\"0.25\"/></m:texture2dgroup>\
+    <m:texture2dgroup id=\"13\" texid=\"3\"><m:tex2coord u=\"0\" v=\"0\"/><m:tex2coord u=\"1\" v=\"0\"/></m:texture2dgroup>\
+    <m:colorgroup id=\"20\"><m:color color=\"#0000FF\"/></m:colorgroup>";
+
+/// A box covered by images: `a` is opaque green, and `b` has red at the left and nothing at the right.
+fn covered(more: &str, group: u32) -> Model {
+    let image = |pixel: fn(usize) -> [u8; 4]| {
+        let mut out = Vec::new();
+        let mut encoder = png::Encoder::new(&mut out, 4, 4);
+        encoder.set_color(png::ColorType::Rgba);
+        let pixels: Vec<u8> = (0..16).flat_map(|i| pixel(i % 4)).collect();
+        encoder.write_header().unwrap().write_image_data(&pixels).unwrap();
+        out
+    };
+    let (a, b) = (image(|_| [0, 255, 0, 255]), image(|x| if x < 2 { [255, 0, 0, 255] } else { [0; 4] }));
+    let mesh = mesh([1.0; 3], |_| format!(" pid=\"{group}\" p1=\"0\" p2=\"1\" p3=\"1\""));
+    let text = model("", &format!("{IMAGES}{more}<object id=\"9\">{mesh}</object>"), "<item objectid=\"9\"/>");
+    let files = [("3D/3dmodel.model", text.as_bytes()), ("3D/a.png", &a[..]), ("3D/b.png", &b[..])];
+    parse(&zip(&files, Pack::Deflate), Format::ThreeMf, None).unwrap()
+}
+
+/// The first row of the image that covers a model.
+fn image(m: &Model) -> Vec<[u8; 4]> {
+    let texture = &m.textures[m.materials[m.parts[0].material].texture.unwrap()];
+    let mut reader = png::Decoder::new(std::io::Cursor::new(texture.data())).read_info().unwrap();
+    let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+    reader.next_frame(&mut pixels).unwrap();
+    pixels.as_chunks::<4>().0[..4].to_vec()
+}
+
+#[test]
+fn images_cover_triangles() {
+    use crabmesh::Wrap;
+    let m = covered("", 11);
+    assert_eq!((m.parts.len(), m.textures.len()), (1, 1), "only what is used");
+    assert_eq!((m.textures[0].wrap, m.textures[0].nearest), ([Wrap::Mirror, Wrap::Clamp], false));
+    let uvs = m.parts[0].uvs.as_ref().unwrap();
+    assert!(uvs.contains(&[0.0, 1.0]) && uvs.contains(&[1.0, 0.75]), "3MF counts from the bottom: {uvs:?}");
+    let m = covered("", 12);
+    assert_eq!((m.textures[0].wrap, m.textures[0].nearest), ([Wrap::Repeat; 2], true));
+    assert!(m.textures[0].transparent);
+    let m = covered("", 13);
+    assert!(m.textures.is_empty() && m.takes_color(), "a missing image only costs the image");
+}
+
+#[test]
+fn images_lie_on_colours_and_each_other() {
+    let layers = |pids: &str, first: &str, second: &str, more: &str| {
+        covered(&format!("<m:multiproperties id=\"30\" pids=\"{pids}\"{more}><m:multi pindices=\"{first}\"/><m:multi pindices=\"{second}\"/></m:multiproperties>"), 30)
+    };
+    let (red, green, blue) = ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]);
+    let m = layers("20 12", "0 0", "0 1", "");
+    assert_eq!(image(&m), [red, red, blue, blue]);
+    assert!(!m.textures[0].transparent);
+    assert_eq!(image(&layers("20 11 12", "0 0 0", "0 1 1", "")), [red, red, green, green]);
+    assert_eq!(image(&layers("20 11 12", "0 0 1", "0 1 0", "")), [red, red, blue, blue], "those that lie differently");
+    let m = layers("20 11", "0 0", "0 1", " blendmethods=\"multiply\"");
+    assert_eq!(image(&m), [green; 4]);
+    assert!(m.parts[0].colors.as_ref().unwrap().iter().all(|c| *c == [0, 0, u16::MAX, u16::MAX]));
+    let m = layers("11 20", "0 0", "1 0", "");
+    assert!(m.textures.is_empty(), "a colour on top hides it");
+}
+
+#[test]
+fn thousands_of_colours_stay_as_they_are() {
+    // More than there can be materials: they end up in the corners.
+    let many: String = (0..300).map(|i| {
+        format!("<object id=\"{}\">{}</object>", 100 + i, mesh([1.0; 3], |t| format!(" pid=\"1\" p1=\"{}\"", i * 12 + t)))
+    }).collect();
+    let shades: String = (0..3600).map(|i| format!("<m:color color=\"#{:02X}{:02X}00\"/>", i % 250, i / 250 * 12)).collect();
+    let items: String = (0..300).map(|i| format!("<item objectid=\"{}\"/>", 100 + i)).collect();
+    let m = read(&model("", &format!("<m:colorgroup id=\"1\">{shades}</m:colorgroup>{many}"), &items)).unwrap();
+    assert_eq!((m.parts.len(), m.materials.len()), (1, 1));
+    let colors: std::collections::HashSet<_> = m.parts[0].colors.as_ref().unwrap().iter().collect();
+    assert_eq!(colors.len(), 3600);
+}
+
+#[test]
+fn a_few_of_many_colours_are_materials() {
     let shades: String = (0..5000).map(|i| format!("<m:color color=\"#{:02X}{:02X}00\"/>", i % 250, i / 250 * 12)).collect();
     let resources = format!("<m:colorgroup id=\"1\">{shades}</m:colorgroup>");
     let wanted = [0, 4999, 2600, 1234];

@@ -148,6 +148,19 @@ describe('Model', () => {
     expect(() => new Model(bytes.slice(0, 90), 'plate.3mf', undefined, undefined, true)).toThrow('not a 3MF file');
   });
 
+  test('covers an OBJ with its image', async () => {
+    const mtl = new TextEncoder().encode('newmtl a\nmap_Kd textures/four.jpg\n');
+    const obj = 'v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nusemtl a\nf 1/1 2/2 3/3\n';
+    const image = await bytesOf(Bun.file(new URL('../../crates/crabmesh/tests/four.jpg', import.meta.url)));
+    const reader = new Reader('a.obj', mtl, true);
+    expect(reader.images).toEqual(['textures/four.jpg']);
+    expect([reader.addImage('other.jpg', image), reader.addImage('four.jpg', image)]).toEqual([false, true]);
+    reader.push(new TextEncoder().encode(obj));
+    const model = reader.finish();
+    expect(model.toGlb(true).length).toBeGreaterThan(image.length);
+    model.free();
+  });
+
   test('refuses other formats', () => {
     expect(() => new Model(OBJ, 'part.step', undefined, false, true)).toThrow("unsupported format 'step'");
   });
@@ -164,6 +177,14 @@ describe('sample models', () => {
     const plate = (Math.PI * 45 ** 2 + 150 * 90) * 6;
     const pins = 3 * Math.PI * 11 ** 2 * 23;
     expect(Math.abs(model.volume! / (3 * 52_839 + plate + pins) - 1)).toBeLessThan(0.005);
+    model.free();
+  });
+
+  test('the vase has colours of its own and is solid', async () => {
+    const { name, make } = SAMPLES.vase;
+    const model = new Model(await bytesOf(make()), name, undefined, undefined, true);
+    expect([model.watertight, model.takesColor]).toEqual([true, false]);
+    expect(textOf(model.toGlb(false), 0, 4000)).toContain('COLOR_0');
     model.free();
   });
 

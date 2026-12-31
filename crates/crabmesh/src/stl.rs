@@ -2,7 +2,12 @@
 
 use std::collections::HashMap;
 
-use crate::{Facts, Material, Model, Result, Simplify, blocks::Blocks, err, model::usable};
+use crate::{
+    Facts, Material, Model, Part, Result, Simplify,
+    blocks::Blocks,
+    err,
+    model::{Vertex, usable},
+};
 
 /// Enough bytes to tell binary from text.
 const SNIFF: usize = 1024;
@@ -34,7 +39,7 @@ impl Reader {
     /// `simplify` must be what is later passed to [`Model::optimize`], which finishes the job.
     pub fn new(simplify: Simplify) -> Self {
         let mut blocks = Blocks::new(simplify);
-        blocks.add_part(0, false);
+        blocks.add_part(Part::default());
         Self::with(blocks)
     }
 
@@ -168,7 +173,7 @@ impl Reader {
         }
         let corners = corners.map(|p| {
             let p = p.map(|c| c + 0.0); // -0.0 equals 0.0 but has different bits
-            *self.seen.entry(p.map(f32::to_bits)).or_insert_with(|| self.blocks.vertex(0, p, None))
+            *self.seen.entry(p.map(f32::to_bits)).or_insert_with(|| self.blocks.vertex(0, Vertex { position: p, ..Vertex::default() }))
         });
         if self.blocks.triangle(0, corners) {
             self.seen.clear();

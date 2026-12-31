@@ -2,28 +2,36 @@
 //!
 //! Reads every object that the file places on the build plate, with its colours. Lengths become millimetres.
 //! Projects from Bambu Studio and OrcaSlicer get the colours of their filaments, also where they are painted on.
-//! Otherwise triangles take the colour of their first corner. Textures and slices are ignored.
+//! Colours can change within a triangle, and PNG and JPEG images can cover it. Slices are ignored.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read;
 
 use quick_xml::events::{BytesStart, Event};
 
 use crate::{
-    Facts, Material, Model, Result, Simplify,
+    Facts, Material, Model, Part, Result, Simplify, Texture, Wrap,
     blocks::Blocks,
     err,
-    model::{srgb_to_linear, usable},
+    model::{Vertex, packed, srgb_to_linear, usable},
     lattice::{Ball, Beam, Cap, Detail, Lattice},
     paint::Painted,
     solid::Solid,
+    texture::MOST_IN_ALL,
     zip::Archive,
 };
 
 /// One object can be placed many times, and those can be placed again: a tiny file can ask for billions.
 const MOST_TRIANGLES: usize = 20_000_000;
 const DEEPEST: usize = 32;
-/// Scans can have a colour for each triangle. Every material is a part of its own, so those would become huge.
+/// Scans can have a colour for each triangle. Every material is a part of its own, so beyond this they become colours of
+/// the corners instead.
 const MOST_MATERIALS: usize = 256;
+/// Bytes in one image, and all of them.
+const LARGEST_IMAGE: u64 = 64 << 20;
+const MOST_IMAGES: usize = 256 << 20;
+/// Pixels of images that are made here, by putting something behind one with holes.
+const MOST_BACKED: usize = 1 << 26;
 
 /// Rows of a 4×3 matrix, for points written as rows.
 type Transform = [[f64; 3]; 4];
@@ -44,7 +52,7 @@ impl Project {
     pub fn read(bytes: &[u8]) -> Result<Self> {
         let archive = Archive::new(bytes)?;
         let root = root_path(&archive)?;
-        let mut package = Package { materials: vec![Material::default()], ..Package::default() };
+        let mut package = Package { materials: vec![Material::default()], props: vec![Prop::default()], ..Package::default() };
         package.read(&archive, &root)?;
         // Large projects keep each object in a file of its own, and those may refer to others.
         while let Some(path) = package.wanted.pop() {
@@ -58,12 +66,11 @@ impl Project {
     }
 
     pub fn build(self, blocks: Blocks) -> Result<Model> {
-        let Self { mut package, settings } = self;
-        let (materials, palette) = reduce(std::mem::take(&mut package.materials));
+        let Self { package, settings } = self;
         let mut scene = Scene {
             package: &package,
-            palette: &palette,
             settings: &settings,
+            paints: Paints::new(&package),
             blocks,
             part_of: HashMap::new(),
             detail: Detail::of(package.rods),
@@ -76,7 +83,8 @@ impl Project {
         for item in &package.items {
             scene.place(item, &scale, 0, 0)?;
         }
-        let mut model = scene.blocks.finish(materials);
+        let mut model = scene.blocks.finish(scene.paints.materials);
+        model.textures = scene.paints.textures;
         model.facts = Facts { unit: Some("mm"), ..model.facts };
         Ok(model)
     }
@@ -112,15 +120,60 @@ struct Object {
     helper: bool,
     positions: Vec<[f32; 3]>,
     triangles: Vec<[u32; 3]>,
-    /// For each triangle; empty while all have `material`.
+    /// For each triangle; empty while all have `material`. With [`VARIED`] it is a number in `varied` instead.
     materials: Vec<u32>,
     material: u32,
+    /// What triangles pick their colours from when they don't say.
+    group: Option<u32>,
+    /// The properties of the corners of triangles that aren't the same all over.
+    varied: Vec<[u32; 3]>,
     /// Triangles that are painted in a slicer, and how; see [`Painted`].
     paint: Vec<(u32, String)>,
     /// The most pieces that this can make.
     paint_size: usize,
     lattice: Option<Box<Lattice>>,
     components: Vec<Placed>,
+}
+
+const VARIED: u32 = 1 << 31;
+
+/// What a corner can have: a colour, and a place on an image.
+#[derive(Clone, Copy, Default)]
+struct Prop {
+    /// Its colour, or the one behind the image.
+    material: u32,
+    image: Option<(u32, Blend)>,
+    uv: [f32; 2],
+}
+
+/// How an image goes with the colour of its corners.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Blend {
+    Alone,
+    Over,
+    Multiply,
+}
+
+/// The properties that share a number, which triangles pick from.
+struct Group {
+    first: u32,
+    count: u32,
+    /// Base materials are what a printer has, and it can't make something in between.
+    solid: bool,
+}
+
+#[derive(Default)]
+struct Groups(HashMap<u32, Group>);
+
+impl Groups {
+    fn start(&mut self, id: u32, solid: bool, first: usize) {
+        self.0.insert(id, Group { first: first as u32, count: 0, solid });
+    }
+
+    /// The number of a property, or of the one without a colour.
+    fn pick(&self, group: u32, index: u32) -> u32 {
+        self.0.get(&group).filter(|g| index < g.count).map_or(0, |g| g.first + index)
+    }
 }
 
 #[derive(Default)]
@@ -132,6 +185,14 @@ struct Package {
     unit: f64,
     materials: Vec<Material>,
     material_of: HashMap<(String, [u32; 4]), u32>,
+    /// All that corners can pick; the first is for what has none.
+    props: Vec<Prop>,
+    textures: Vec<Texture>,
+    /// Images on top of others.
+    layered: HashMap<(u32, u32), u32>,
+    /// Pixels in all images, and in those made here.
+    pixels: usize,
+    backed: usize,
     /// Rods and balls of all lattices.
     rods: usize,
 }
@@ -141,8 +202,11 @@ impl Package {
         let is_root = self.files.is_empty();
         let mut objects: HashMap<u32, Object> = HashMap::new();
         // The colours that triangles pick from, by the number of their group.
-        let mut groups: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut groups = Groups::default();
         let mut group = 0;
+        // The images by number, and the one of the current group.
+        let mut images: HashMap<u32, u32> = HashMap::new();
+        let mut image = None;
         // What the current group mixes: base materials, or whole groups on top of each other.
         let mut mixed: Vec<u32> = Vec::new();
         let mut multiply: Vec<bool> = Vec::new();
@@ -177,7 +241,7 @@ impl Package {
                 }
                 "triangle" => {
                     if let Some((_, object)) = &mut current {
-                        triangle(tag, object, &groups)?;
+                        triangle(tag, object, &groups, &self.props)?;
                     }
                 }
                 "model" if is_root => {
@@ -192,57 +256,78 @@ impl Package {
                         other => return err(format!("the 3MF has the unknown unit '{other}'")),
                     };
                 }
-                "basematerials" | "colorgroup" => {
+                name @ ("basematerials" | "colorgroup") => {
                     group = required(tag, "id")?;
-                    groups.insert(group, Vec::new());
+                    groups.start(group, name == "basematerials", self.props.len());
+                }
+                "texture2d" => {
+                    if let Some(texture) = self.image(archive, tag)? {
+                        images.insert(required(tag, "id")?, texture);
+                    }
+                }
+                "texture2dgroup" => {
+                    group = required(tag, "id")?;
+                    image = optional(tag, "texid")?.and_then(|id| images.get(&id)).map(|&i| (i, Blend::Alone));
+                    groups.start(group, false, self.props.len());
+                }
+                "tex2coord" => {
+                    let place = |name| {
+                        let number = attribute(tag, name)?.and_then(|v| v.trim().parse::<f32>().ok());
+                        number.filter(|v| v.is_finite()).map_or_else(|| err("the 3MF has an unreadable tex2coord"), Ok)
+                    };
+                    // 3MF counts from the bottom.
+                    let uv = [place("u")?, 1.0 - place("v")?];
+                    self.add(&mut groups, group, Prop { image, uv, ..Prop::default() });
                 }
                 name @ ("base" | "color") => {
                     let (key, label) = if name == "base" { ("displaycolor", "name") } else { ("color", "") };
                     let (color, label) = (attribute(tag, key)?, attribute(tag, label)?);
                     let material = self.material(label.unwrap_or_default(), color_of(&color.unwrap_or_default())?);
-                    groups.entry(group).or_default().push(material);
+                    self.add(&mut groups, group, Prop { material, ..Prop::default() });
                 }
                 "compositematerials" => {
                     group = required(tag, "id")?;
                     let base = required(tag, "matid")?;
-                    mixed = numbers(tag, "matindices")?.into_iter().map(|i| pick(&groups, base, i)).collect();
-                    groups.insert(group, Vec::new());
+                    let indices: Vec<u32> = numbers(tag, "matindices")?;
+                    mixed = indices.into_iter().map(|i| self.solid(groups.pick(base, i))).collect();
+                    groups.start(group, false, self.props.len());
                 }
                 "composite" => {
                     let shares: Vec<f32> = numbers(tag, "values")?;
                     let color = self.mix(&mixed, &shares);
                     let material = color.map_or(0, |c| self.material(String::new(), c));
-                    groups.entry(group).or_default().push(material);
+                    self.add(&mut groups, group, Prop { material, ..Prop::default() });
                 }
                 "multiproperties" => {
                     group = required(tag, "id")?;
                     mixed = numbers(tag, "pids")?;
                     let methods = attribute(tag, "blendmethods")?.unwrap_or_default();
                     multiply = methods.split_ascii_whitespace().map(|m| m == "multiply").collect();
-                    groups.insert(group, Vec::new());
+                    groups.start(group, false, self.props.len());
                 }
                 "multi" => {
                     let picked: Vec<u32> = numbers(tag, "pindices")?;
                     let layers = mixed.iter().enumerate().map(|(layer, &group)| {
-                        let material = pick(&groups, group, picked.get(layer).copied().unwrap_or(0));
-                        (material, layer > 0 && multiply.get(layer - 1).copied().unwrap_or(false))
+                        let prop = groups.pick(group, picked.get(layer).copied().unwrap_or(0));
+                        (prop, layer > 0 && multiply.get(layer - 1).copied().unwrap_or(false))
                     });
-                    let material = self.stack(layers);
-                    groups.entry(group).or_default().push(material);
+                    let layers: Vec<_> = layers.collect();
+                    let prop = self.stack(&layers);
+                    self.add(&mut groups, group, prop);
                 }
                 "beamlattice" => {
                     if let Some((_, object)) = &mut current {
-                        defaults = Defaults::read(tag, object, &groups)?;
+                        defaults = Defaults::read(tag, object, &groups, &self.props)?;
                     }
                 }
                 "beam" => {
                     if let Some((_, object)) = &mut current {
-                        beam(tag, object, &defaults, &groups)?;
+                        beam(tag, object, &defaults, &groups, &self.props)?;
                     }
                 }
                 "ball" => {
                     if let Some((_, object)) = &mut current {
-                        ball(tag, object, &defaults, &groups)?;
+                        ball(tag, object, &defaults, &groups, &self.props)?;
                     }
                 }
                 "object" => {
@@ -250,8 +335,9 @@ impl Package {
                         helper: attribute(tag, "type")?.is_some_and(|t| t == "other"),
                         ..Object::default()
                     };
-                    if let Some(id) = optional(tag, "pid")? {
-                        object.material = pick(&groups, id, optional(tag, "pindex")?.unwrap_or(0));
+                    object.group = optional(tag, "pid")?;
+                    if let Some(id) = object.group {
+                        object.material = self.solid(groups.pick(id, optional(tag, "pindex")?.unwrap_or(0)));
                     }
                     let id = required(tag, "id")?;
                     if empty {
@@ -287,10 +373,50 @@ impl Package {
         Ok(())
     }
 
+    fn add(&mut self, groups: &mut Groups, group: u32, prop: Prop) {
+        if let Some(group) = groups.0.get_mut(&group) {
+            group.count += 1;
+            self.props.push(prop);
+        }
+    }
+
+    /// The material of a property, where only one colour will do.
+    fn solid(&self, prop: u32) -> u32 {
+        self.props[prop as usize].material
+    }
+
+    /// Reads an image. One that is missing or broken only costs the model its image.
+    fn image(&mut self, archive: &Archive, tag: &BytesStart) -> Result<Option<u32>> {
+        let Some(path) = attribute(tag, "path")? else { return Ok(None) };
+        let mut data = Vec::new();
+        let file = archive.read(&file_key(&path));
+        if !file.is_ok_and(|f| f.take(LARGEST_IMAGE + 1).read_to_end(&mut data).is_ok()) {
+            return Ok(None);
+        }
+        let used: usize = self.textures.iter().map(|t| t.data().len()).sum();
+        if data.len() as u64 > LARGEST_IMAGE || used + data.len() > MOST_IMAGES {
+            return err("the 3MF has too many or too large images");
+        }
+        let Some(texture) = Texture::new(data) else { return Ok(None) };
+        self.pixels += texture.pixels;
+        if self.pixels > MOST_IN_ALL {
+            return err("the 3MF has too many or too large images");
+        }
+        let wrap = |style: Option<String>| match style.as_deref() {
+            Some("mirror") => Wrap::Mirror,
+            Some("clamp" | "none") => Wrap::Clamp,
+            _ => Wrap::Repeat,
+        };
+        let wrap = [wrap(attribute(tag, "tilestyleu")?), wrap(attribute(tag, "tilestylev")?)];
+        let nearest = attribute(tag, "filter")?.as_deref() == Some("nearest");
+        self.textures.push(Texture { wrap, nearest, ..texture });
+        Ok(Some(self.textures.len() as u32 - 1))
+    }
+
     /// The number of the material with this name and linear colour.
     fn material(&mut self, name: String, color: [f32; 4]) -> u32 {
         *self.material_of.entry((name, color.map(f32::to_bits))).or_insert_with_key(|(name, _)| {
-            self.materials.push(Material { name: name.clone(), color, metallic: 0.0, roughness: 0.6 });
+            self.materials.push(Material { name: name.clone(), color, ..Material::matte(None) });
             self.materials.len() as u32 - 1
         })
     }
@@ -307,9 +433,59 @@ impl Package {
         })
     }
 
-    /// Each layer over the ones before it, or multiplied with them. Those without a known colour, such as textures,
-    /// are left out.
-    fn stack(&mut self, layers: impl Iterator<Item = (u32, bool)>) -> u32 {
+    /// Each layer over the ones before it, or multiplied with them. Several images become one if they lie
+    /// the same way. Otherwise only the last is kept, since GLB has no way to put one on top of another.
+    fn stack(&mut self, layers: &[(u32, bool)]) -> Prop {
+        let props: Vec<_> = layers.iter().map(|&(p, multiply)| (self.props[p as usize], multiply)).collect();
+        let colors = |from: &[(Prop, bool)]| -> Vec<_> {
+            from.iter().filter(|(p, _)| p.image.is_none()).map(|(p, multiply)| (p.material, *multiply)).collect()
+        };
+        let image = props.iter().rposition(|(p, _)| p.image.is_some());
+        let above = image.map_or(&props[..], |i| &props[i + 1..]);
+        let hides = |(p, multiply): &(Prop, bool)| {
+            !multiply && p.material != 0 && self.materials[p.material as usize].color[3] >= 1.0
+        };
+        let (Some(at), false) = (image, above.iter().any(hides)) else {
+            let from = above.iter().rposition(hides).map_or(0, |i| props.len() - above.len() + i);
+            return Prop { material: self.stack_colors(colors(&props[from..]).into_iter()), ..Prop::default() };
+        };
+        let (prop, multiply) = props[at];
+        let Some((mut texture, _)) = prop.image else { return prop };
+        if let Some((lower, _)) = props[..at].iter().rfind(|(p, _)| p.image.is_some())
+            && let (Some((lower_texture, _)), false) = (lower.image, multiply)
+            && lower.uv == prop.uv
+        {
+            texture = self.layer(texture, lower_texture);
+        }
+        let below = self.stack_colors(colors(&props[..at]).into_iter());
+        let tint = self.stack_colors(colors(above).into_iter().filter(|(_, multiply)| *multiply));
+        let (material, blend) = match (below, tint) {
+            (0, 0) => (0, Blend::Alone),
+            (0, tint) => (tint, Blend::Multiply),
+            (below, _) if multiply => (below, Blend::Multiply),
+            (below, _) => (below, Blend::Over),
+        };
+        Prop { material, image: Some((texture, blend)), uv: prop.uv }
+    }
+
+    /// The number of an image with another behind it.
+    fn layer(&mut self, top: u32, below: u32) -> u32 {
+        if let Some(&done) = self.layered.get(&(top, below)) {
+            return done;
+        }
+        let texture = &self.textures[top as usize];
+        self.backed += texture.pixels;
+        let wanted = texture.transparent && self.backed <= MOST_BACKED;
+        let made = wanted.then(|| texture.over_image(&self.textures[below as usize])).flatten();
+        let number = made.map_or(top, |made| {
+            self.textures.push(made);
+            self.textures.len() as u32 - 1
+        });
+        self.layered.insert((top, below), number);
+        number
+    }
+
+    fn stack_colors(&mut self, layers: impl Iterator<Item = (u32, bool)>) -> u32 {
         let mut layers = layers.filter(|(material, _)| *material != 0);
         let Some((first, _)) = layers.next() else { return 0 };
         let mut color = self.materials[first as usize].color;
@@ -339,52 +515,6 @@ fn color_of(text: &str) -> Result<[f32; 4]> {
     Ok([srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(b), a])
 }
 
-/// Few enough materials, and which of them replaces each of the originals. Median cut: keep halving the group of
-/// colours that differ most, and then use the average of each group.
-fn reduce(materials: Vec<Material>) -> (Vec<Material>, Vec<u32>) {
-    if materials.len() <= MOST_MATERIALS {
-        let same = (0..materials.len() as u32).collect();
-        return (materials, same);
-    }
-    // Roughly as the eye sees differences.
-    let seen = |i: u32, channel: usize| materials[i as usize].color[channel].max(0.0).sqrt();
-    let spread = |group: &[u32]| {
-        (0..4)
-            .map(|channel| {
-                let ends = group.iter().map(|&i| seen(i, channel));
-                (ends.clone().fold(0.0, f32::max) - ends.fold(f32::INFINITY, f32::min), channel)
-            })
-            .max_by(|a, b| a.0.total_cmp(&b.0))
-            .unwrap_or((0.0, 0))
-    };
-    // The first is what has no colour of its own, and stays apart.
-    let all: Vec<u32> = (1..materials.len() as u32).collect();
-    let mut groups = vec![(spread(&all), all)];
-    while groups.len() < MOST_MATERIALS - 1 {
-        let widest = (0..groups.len()).max_by(|&a, &b| groups[a].0.0.total_cmp(&groups[b].0.0)).unwrap_or(0);
-        let ((_, channel), mut group) = groups.swap_remove(widest);
-        group.sort_by(|&a, &b| seen(a, channel).total_cmp(&seen(b, channel)));
-        let rest = group.split_off(group.len() / 2);
-        groups.extend([(spread(&group), group), (spread(&rest), rest)]);
-    }
-
-    let mut palette = vec![0; materials.len()];
-    let mut reduced = vec![materials[0].clone()];
-    for (_, group) in groups.iter().filter(|(_, group)| !group.is_empty()) {
-        let average = |channel| group.iter().map(|&i| materials[i as usize].color[channel]).sum::<f32>() / group.len() as f32;
-        group.iter().for_each(|&i| palette[i as usize] = reduced.len() as u32);
-        let first = &materials[group[0] as usize];
-        let name = if group.len() == 1 { first.name.clone() } else { String::new() };
-        reduced.push(Material { name, color: std::array::from_fn(average), ..first.clone() });
-    }
-    (reduced, palette)
-}
-
-/// Colours that aren't plain ones, such as textures, end up as the default.
-fn pick(groups: &HashMap<u32, Vec<u32>>, group: u32, index: u32) -> u32 {
-    groups.get(&group).and_then(|g| g.get(index as usize)).copied().unwrap_or(0)
-}
-
 fn vertex(tag: &BytesStart) -> Result<[f32; 3]> {
     let mut point = [f32::NAN; 3];
     for (key, value) in attributes(tag) {
@@ -399,16 +529,19 @@ fn vertex(tag: &BytesStart) -> Result<[f32; 3]> {
     if point.iter().any(|c| c.is_nan()) { err("the 3MF has an unreadable vertex") } else { Ok(point) }
 }
 
-fn triangle(tag: &BytesStart, object: &mut Object, groups: &HashMap<u32, Vec<u32>>) -> Result<()> {
+fn triangle(tag: &BytesStart, object: &mut Object, groups: &Groups, props: &[Prop]) -> Result<()> {
     let mut corners = [u32::MAX; 3];
-    let (mut group, mut index) = (None, None);
+    let mut group = object.group;
+    let mut picked = [None; 3];
     for (key, value) in attributes(tag) {
         let slot = match key? {
             "v1" => &mut corners[0],
             "v2" => &mut corners[1],
             "v3" => &mut corners[2],
             "pid" => group.insert(0),
-            "p1" => index.insert(0),
+            "p1" => picked[0].insert(0),
+            "p2" => picked[1].insert(0),
+            "p3" => picked[2].insert(0),
             "paint_color" if !value.is_empty() => {
                 object.paint_size += value.len();
                 object.paint.push((object.triangles.len() as u32, value.into_owned()));
@@ -422,8 +555,19 @@ fn triangle(tag: &BytesStart, object: &mut Object, groups: &HashMap<u32, Vec<u32
     if corners.iter().any(|&c| c as usize >= object.positions.len()) {
         return err("the 3MF has a triangle that refers to a missing vertex");
     }
-    let material = match (group, index) {
-        (Some(group), Some(index)) => pick(groups, group, index),
+    let material = match (group, picked[0]) {
+        (Some(group), Some(first)) => {
+            let picked = picked.map(|index| groups.pick(group, index.unwrap_or(first)));
+            let [a, b, c] = picked.map(|p| props[p as usize]);
+            let same = a.material == b.material && a.material == c.material;
+            let solid = groups.0.get(&group).is_none_or(|g| g.solid);
+            if a.image.is_none() && (same || solid) || object.varied.len() >= VARIED as usize {
+                a.material
+            } else {
+                object.varied.push(picked);
+                VARIED | (object.varied.len() as u32 - 1)
+            }
+        }
         _ => object.material,
     };
     if material != object.material && object.materials.is_empty() {
@@ -465,7 +609,7 @@ impl Default for Defaults {
 }
 
 impl Defaults {
-    fn read(tag: &BytesStart, object: &mut Object, groups: &HashMap<u32, Vec<u32>>) -> Result<Self> {
+    fn read(tag: &BytesStart, object: &mut Object, groups: &Groups, props: &[Prop]) -> Result<Self> {
         // The first drafts of the extension had shorter names, which are still in use.
         let clipping = attribute(tag, "clippingmode")?.or(attribute(tag, "clipping")?);
         let clip = match clipping.as_deref() {
@@ -481,7 +625,7 @@ impl Defaults {
             cap: cap(tag, "cap")?.unwrap_or(Cap::Round),
             group,
             material: match group {
-                Some(group) => pick(groups, group, optional(tag, "pindex")?.unwrap_or(0)),
+                Some(group) => props[groups.pick(group, optional(tag, "pindex")?.unwrap_or(0)) as usize].material,
                 None => object.material,
             },
             balls: balls == "mixed" || balls == "all",
@@ -491,10 +635,10 @@ impl Defaults {
     }
 
     /// The colour of one rod or ball.
-    fn pick(&self, tag: &BytesStart, index: &str, groups: &HashMap<u32, Vec<u32>>) -> Result<u32> {
+    fn pick(&self, tag: &BytesStart, index: &str, groups: &Groups, props: &[Prop]) -> Result<u32> {
         let group = optional(tag, "pid")?.or(self.group);
         Ok(match (group, optional(tag, index)?) {
-            (Some(group), Some(index)) => pick(groups, group, index),
+            (Some(group), Some(index)) => props[groups.pick(group, index) as usize].material,
             _ => self.material,
         })
     }
@@ -513,7 +657,7 @@ impl Defaults {
     }
 }
 
-fn beam(tag: &BytesStart, object: &mut Object, all: &Defaults, groups: &HashMap<u32, Vec<u32>>) -> Result<()> {
+fn beam(tag: &BytesStart, object: &mut Object, all: &Defaults, groups: &Groups, props: &[Prop]) -> Result<()> {
     let ends = [required(tag, "v1")?, required(tag, "v2")?];
     let [Some(a), Some(b)] = ends.map(|i| object.positions.get(i as usize)) else {
         return err("the 3MF has a beam that refers to a missing vertex");
@@ -525,20 +669,20 @@ fn beam(tag: &BytesStart, object: &mut Object, all: &Defaults, groups: &HashMap<
     let first = length(tag, "r1")?;
     let radii = [first.unwrap_or(all.radius), length(tag, "r2")?.or(first).unwrap_or(all.radius)];
     let caps = [cap(tag, "cap1")?.unwrap_or(all.cap), cap(tag, "cap2")?.unwrap_or(all.cap)];
-    let material = all.pick(tag, "p1", groups)?;
+    let material = all.pick(tag, "p1", groups, props)?;
     if let Some(lattice) = &mut object.lattice {
         lattice.beams.push(Beam { ends, radii, caps, material });
     }
     Ok(())
 }
 
-fn ball(tag: &BytesStart, object: &mut Object, all: &Defaults, groups: &HashMap<u32, Vec<u32>>) -> Result<()> {
+fn ball(tag: &BytesStart, object: &mut Object, all: &Defaults, groups: &Groups, props: &[Prop]) -> Result<()> {
     let center = required(tag, "vindex")?;
     if center as usize >= object.positions.len() {
         return err("the 3MF has a ball that refers to a missing vertex");
     }
     let Some(radius) = length(tag, "r")?.or(all.ball_radius).filter(|_| all.balls) else { return Ok(()) };
-    let material = all.pick(tag, "p", groups)?;
+    let material = all.pick(tag, "p", groups, props)?;
     if let Some(lattice) = &mut object.lattice {
         lattice.balls.push(Ball { center, radius, material });
     }
@@ -641,13 +785,113 @@ fn read_objects(archive: &Archive) -> Result<HashMap<u32, ObjectSettings>> {
     Ok(objects)
 }
 
+/// The materials and images that end up in the model, which are only those that something uses.
+struct Paints<'a> {
+    package: &'a Package,
+    materials: Vec<Material>,
+    textures: Vec<Texture>,
+    /// By number in the package, and the same for its images, along with the colour behind them.
+    solid_of: HashMap<u32, usize>,
+    image_of: HashMap<(u32, u32), usize>,
+    /// White, for what has its colours at the corners.
+    blank: Option<usize>,
+    /// Too many colours for a material each.
+    many: bool,
+    backed: usize,
+}
+
+/// What a triangle or rod looks like: the material, and what its corners need.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct Look {
+    material: usize,
+    colors: bool,
+    uvs: bool,
+}
+
+impl<'a> Paints<'a> {
+    fn new(package: &'a Package) -> Self {
+        let mut used = vec![false; package.materials.len()];
+        for object in package.files.values().flat_map(HashMap::values) {
+            let lattice = object.lattice.iter().flat_map(|l| l.materials());
+            let own = object.materials.iter().copied().filter(|m| m & VARIED == 0);
+            own.chain(lattice).chain([object.material]).for_each(|m| used[m as usize] = true);
+        }
+        Self {
+            package,
+            materials: Vec::new(),
+            textures: Vec::new(),
+            solid_of: HashMap::new(),
+            image_of: HashMap::new(),
+            blank: None,
+            many: used.iter().filter(|u| **u).count() > MOST_MATERIALS,
+            backed: package.backed,
+        }
+    }
+
+    fn color(&self, material: u32) -> [f32; 4] {
+        self.package.materials[material as usize].color
+    }
+
+    fn solid(&mut self, material: u32) -> Look {
+        if self.many && material != 0 {
+            return Look { material: self.blank(), colors: true, uvs: false };
+        }
+        let material = *self.solid_of.entry(material).or_insert_with(|| {
+            self.materials.push(self.package.materials[material as usize].clone());
+            self.materials.len() - 1
+        });
+        Look { material, colors: false, uvs: false }
+    }
+
+    fn blank(&mut self) -> usize {
+        *self.blank.get_or_insert_with(|| {
+            self.materials.push(Material::matte(None));
+            self.materials.len() - 1
+        })
+    }
+
+    /// For a triangle with these at its corners.
+    fn varied(&mut self, [a, b, c]: [Prop; 3]) -> Look {
+        let Some((image, blend)) = a.image else {
+            return Look { material: self.blank(), colors: true, uvs: false };
+        };
+        let texture = &self.package.textures[image as usize];
+        // An image with holes needs what is behind it, and that has to be part of the image. Where the corners differ,
+        // the first will do.
+        let behind = if blend == Blend::Over && texture.transparent { a.material } else { 0 };
+        let color = self.color(behind);
+        let material = *self.image_of.entry((image, behind)).or_insert_with(|| {
+            self.backed += if behind != 0 { texture.pixels } else { 0 };
+            let wanted = behind != 0 && self.backed <= MOST_BACKED;
+            let backed = wanted.then(|| texture.over(|_| color)).flatten();
+            self.textures.push(backed.unwrap_or_else(|| texture.clone()));
+            self.materials.push(Material::matte(Some(self.textures.len() - 1)));
+            self.materials.len() - 1
+        });
+        let tinted = |p: &Prop| p.material != 0 && p.image.is_some_and(|(_, blend)| blend == Blend::Multiply);
+        Look { material, colors: [a, b, c].iter().any(tinted), uvs: true }
+    }
+}
+
+impl Look {
+    fn part(self, normals: bool) -> Part {
+        Part {
+            material: self.material,
+            normals: normals.then(Vec::new),
+            colors: self.colors.then(Vec::new),
+            uvs: self.uvs.then(Vec::new),
+            ..Part::default()
+        }
+    }
+}
+
 /// Puts objects where they belong, with one part for each material.
 struct Scene<'a> {
     package: &'a Package,
-    palette: &'a [u32],
+    paints: Paints<'a>,
     settings: &'a Settings,
     blocks: Blocks,
-    part_of: HashMap<u32, usize>,
+    part_of: HashMap<Look, usize>,
     detail: Detail,
     /// What lattices are cut off at, by file and object.
     solids: HashMap<(&'a str, u32), Solid>,
@@ -734,11 +978,14 @@ impl<'a> Scene<'a> {
             if self.blocks.only_measures() {
                 return;
             }
-            let material = self.palette[if material == 0 { base } else { material } as usize];
-            let part = self.blocks.lattice(material as usize);
+            let material = if material == 0 { base } else { material };
+            let look = self.paints.solid(material);
+            let part = self.blocks.lattice(look.part(true));
             let first = part.positions.len() as u32;
             part.indices.extend(shape.triangles.iter().flat_map(turned).map(|i| first + i));
             part.positions.extend(points);
+            let color = packed(self.paints.color(material));
+            part.colors.iter_mut().for_each(|c| c.resize(part.positions.len(), color));
             let sign = if mirrored { -1.0 } else { 1.0 };
             part.normals.get_or_insert_default().extend(shape.normals.iter().map(|n| {
                 let n: [f64; 3] = std::array::from_fn(|i| sign * (0..3).map(|k| n[k] * facing[k][i]).sum::<f64>());
@@ -778,47 +1025,85 @@ impl<'a> Scene<'a> {
             None => object.triangles[i as usize],
         };
         let base = self.settings.material(filament).unwrap_or(0);
-        let material = |i: u32| {
+        // What each corner has, for triangles that aren't the same all over.
+        let varied = |i: u32| {
+            let own = object.materials.get(i as usize).filter(|m| painted.is_none() && *m & VARIED != 0)?;
+            Some(object.varied[(own & !VARIED) as usize])
+        };
+        let solid = |i: u32| {
             let piece = painted.as_ref().map(|p| p.pieces[i as usize]);
-            let source = piece.map_or(i, |p| p.source);
-            let own = object.materials.get(source as usize).copied().unwrap_or(object.material);
+            let own = object.materials.get(piece.map_or(i, |p| p.source) as usize).copied().unwrap_or(object.material);
+            let own = match own & VARIED {
+                0 => own,
+                _ => self.package.solid(object.varied[(own & !VARIED) as usize][0]),
+            };
             let own = if own == 0 { base } else { own };
-            self.palette[piece.and_then(|p| self.settings.material(p.filament)).unwrap_or(own) as usize]
+            piece.and_then(|p| self.settings.material(p.filament)).unwrap_or(own)
+        };
+        let props = &self.package.props;
+        let paints = &mut self.paints;
+        let mut look = |i: u32| match varied(i) {
+            Some(corners) => paints.varied(corners.map(|p| props[p as usize])),
+            None => paints.solid(solid(i)),
         };
 
-        // By material, so that each needs one pass over the triangles that use it.
+        // By look, so that each needs one pass over the triangles that have it.
         let mut order: Vec<u32> = (0..count as u32).collect();
+        let mut looks: Vec<Look> = Vec::new();
         if painted.is_some() || !object.materials.is_empty() {
-            order.sort_by_key(|&i| material(i));
+            looks = order.iter().map(|&i| look(i)).collect();
+            order.sort_by_key(|&i| looks[i as usize]);
+        } else if count > 0 {
+            looks.push(look(0));
         }
+        let look = |i: u32| *looks.get(i as usize).unwrap_or(&looks[0]);
         let [x, y, z, _] = transform;
         let mirrored = dot(x, &cross(y, z)) < 0.0;
         let mut moved = vec![NEW; positions.len()];
-        for run in order.chunk_by(|&a, &b| material(a) == material(b)) {
-            let material = material(run[0]);
-            let part = *self.part_of.entry(material).or_insert_with(|| {
-                self.blocks.add_part(material as usize, false)
-            });
+        // The same for points that can have more than one colour or place on the image.
+        let mut moved_as: HashMap<(u32, u32), u32> = HashMap::new();
+        for run in order.chunk_by(|&a, &b| look(a) == look(b)) {
+            let look = look(run[0]);
+            let part =
+                *self.part_of.entry(look).or_insert_with(|| self.blocks.add_part(look.part(false)));
             for &i in run {
                 let mut corners = corners(i);
+                // A property, or a material.
+                let mut paints = varied(i).unwrap_or_else(|| [if look.colors { VARIED | solid(i) } else { 0 }; 3]);
                 if mirrored {
                     corners.swap(1, 2);
+                    paints.swap(1, 2);
                 }
                 let points = corners.map(|c| apply(transform, positions[c as usize]));
                 if !points.iter().all(usable) {
                     continue;
                 }
                 let corners: [u32; 3] = std::array::from_fn(|k| {
-                    let index = &mut moved[corners[k] as usize];
+                    let index = if look.colors || look.uvs {
+                        moved_as.entry((corners[k], paints[k])).or_insert(NEW)
+                    } else {
+                        &mut moved[corners[k] as usize]
+                    };
                     if *index == NEW {
-                        *index = self.blocks.vertex(part, points[k], None);
+                        let mut vertex = Vertex { position: points[k], ..Vertex::default() };
+                        if look.colors || look.uvs {
+                            let prop = match paints[k] & VARIED {
+                                0 => props[paints[k] as usize],
+                                _ => Prop { material: paints[k] & !VARIED, ..Prop::default() },
+                            };
+                            vertex.color = packed(self.package.materials[prop.material as usize].color);
+                            vertex.uv = prop.uv;
+                        }
+                        *index = self.blocks.vertex(part, vertex);
                     }
                     *index
                 });
                 if self.blocks.triangle(part, corners) {
                     moved.fill(NEW);
+                    moved_as.clear();
                 }
             }
+            moved_as.clear();
             if run.len() < order.len() {
                 for corner in run.iter().flat_map(|&i| corners(i)) {
                     moved[corner as usize] = NEW;

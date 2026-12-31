@@ -31,8 +31,8 @@ browser, no graphics card and no C++ code, so it runs wherever Rust or WebAssemb
 ## Why CrabMesh?
 
 - **No heavy sandbox:** a thumbnail comes from a small software renderer, not from Chrome in a container. The command is
-  one file of about 1 MB.
-- **Convert in a web page:** the same code is about 310 kB of WebAssembly, compressed, and the model never leaves the
+  one file of about 1.5 MB.
+- **Convert in a web page:** the same code is about 400 kB of WebAssembly, compressed, and the model never leaves the
   computer.
 - **Little memory:** large STL files are simplified while they are read, so they never have to fit in memory.
 - **Small files:** triangles are reduced, positions quantized and everything packed with meshopt, which three.js and
@@ -75,6 +75,12 @@ Volume      52838.96
 Watertight  yes
 ```
 
+An OBJ gets its colours from its MTL, and images from the folder that the MTL is in:
+
+```bash
+crabmesh convert chair.obj chair.glb --mtl chair.mtl
+```
+
 From a 3MF you get everything on the build plate, in place and in colour. Z points up in 3MF, so it is turned the way
 glTF wants it; for other files, say `--up z` if that is what they use.
 
@@ -102,6 +108,7 @@ import init, { Reader } from './engine/crabmesh_web.js';
 await init();
 
 const reader = new Reader(file.name, undefined, true); // materials of an OBJ, and whether to simplify
+for (const image of images) reader.addImage(image.name, new Uint8Array(await image.arrayBuffer())); // only for OBJ
 for await (const piece of file.stream()) reader.push(piece);
 
 const model = reader.finish(); // or finish(true) when Z is up
@@ -119,18 +126,19 @@ model.free();
 | Format | What is read |
 |---|---|
 | **STL** | Binary and text. |
-| **OBJ** | Polygons of any shape, normals, and colours, opacity, metalness and roughness from an MTL file. |
-| **3MF** | Everything on the build plate, in place: copies, assemblies, mirrored parts and projects of several files. All units, as millimetres. Colours for objects and triangles, also mixed and layered ones. |
+| **OBJ** | Polygons of any shape, normals, and colours, opacity, metalness, roughness and images from an MTL file. Colours that scanners give to points. |
+| **3MF** | Everything on the build plate, in place: copies, assemblies, mirrored parts and projects of several files. All units, as millimetres. Colours for objects, triangles and corners, also mixed and layered ones, and images. |
 | **Beam lattices in 3MF** | Rods and balls with their radii, ends and colours, also when they are cut off at another shape. Up to about a million. |
 | **OrcaSlicer and Bambu Studio projects** | The filament colour of each object and part, and colours painted on with the brush. Modifiers, negative parts and support shapes are left out. |
-| **GLB** | Its own files, and those of others. Textures, skins and animations are ignored. |
+| **GLB** | Its own files, and those of others, with their colours and images. Other textures, skins and animations are ignored. |
 
 **Converts to GLB**
 
 - Simplifies STL, OBJ and 3MF while they are read, so that large files need [little memory](#large-files-little-memory).
 - Welds, simplifies and reorders triangles. By itself it decides how many to keep; you can also give a share, or keep all.
 - Quantizes positions and compresses with meshopt, or writes plain GLB for readers without it.
-- Keeps borders between colours in place, so that no cracks open.
+- Keeps borders between colours in place, so that no cracks open, and colours and images where they belong.
+- Puts PNG and JPEG images in the file as they are.
 - Turns models with Z up the way glTF wants them.
 
 **Takes pictures**
@@ -200,7 +208,6 @@ The library keeps no global state and touches no files or network.
 Everything under [Features](#features) works today. Not there yet:
 
 - [ ] Packages on crates.io and npm
-- [ ] Textures, and colours that change within a triangle
 
 STEP files need a CAD kernel, and are not planned.
 

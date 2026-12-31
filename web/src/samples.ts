@@ -7,6 +7,7 @@ export const SAMPLES: Record<string, { name: string; make: () => Blob }> = {
   gear: { name: 'gear.stl', make: gear },
   knot: { name: 'knot.stl', make: knot },
   train: { name: 'gear-train.3mf', make: train },
+  vase: { name: 'vase.3mf', make: vase },
 };
 
 function stl(triangles: Point[][]): Blob {
@@ -138,6 +139,62 @@ ${[-distance, 0, distance].map((x) => `<component objectid="5" ${turned(0, x, 0)
 <item objectid="3" ${turned(tooth, 0, 15)}/>
 <item objectid="2" ${turned(gap, distance, 15)}/>
 </build>
+</model>`;
+
+  return new Blob([zip('3D/3dmodel.model', new TextEncoder().encode(model))]);
+}
+
+/** A twisted vase whose colours flow into each other. */
+function vase(): Blob {
+  const [rings, sides, wall] = [96, 144, 2];
+  const height = 120;
+  const radius = (h: number) => 26 + 12 * Math.sin(h * 5.2 + 0.4) + 4 * h;
+  const wave = (h: number, angle: number) => 1 + 0.09 * Math.cos(8 * (angle + h * 1.6));
+
+  // Up the outside, and down the inside to a floor.
+  const heights = Array.from({ length: rings }, (_, i) => i / (rings - 1));
+  const profile = [
+    ...heights.map((h) => ({ h, inset: 0 })),
+    ...heights.map((h) => ({ h: Math.max(h, 0.03), inset: wall })).reverse(),
+  ];
+  const points: Point[] = profile.flatMap(({ h, inset }) =>
+    Array.from({ length: sides }, (_, s): Point => {
+      const angle = (s / sides) * 2 * Math.PI;
+      const r = radius(h) * wave(h, angle) - inset;
+      return [Math.cos(angle) * r, Math.sin(angle) * r, h * height];
+    }),
+  );
+  const [below, floor] = [points.length, points.length + 1];
+  points.push([0, 0, 0], [0, 0, 0.03 * height]);
+
+  const triangles: number[][] = [];
+  const last = (profile.length - 1) * sides;
+  for (let s = 0; s < sides; s++) {
+    const next = (s + 1) % sides;
+    for (let at = 0; at < last; at += sides) {
+      triangles.push([at + s, at + next, at + sides + next], [at + s, at + sides + next, at + sides + s]);
+    }
+    triangles.push([below, next, s], [floor, last + s, last + next]);
+  }
+
+  // One colour for each point, from teal through yellow to red.
+  const stops = [[24, 78, 119], [30, 150, 142], [244, 200, 80], [226, 86, 44]];
+  const color = ([x, y, z]: Point) => {
+    const at = Math.min(Math.max(z / height + 0.08 * Math.sin(3 * Math.atan2(y, x)), 0), 0.9999) * 3;
+    const [from, to] = [stops[Math.floor(at)], stops[Math.floor(at) + 1]];
+    const parts = from.map((c, i) => Math.round(c + (to[i] - c) * (at % 1)));
+    return `#${parts.map((c) => c.toString(16).padStart(2, '0')).join('')}`;
+  };
+  const model = `<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:m="http://schemas.microsoft.com/3dmanufacturing/material/2015/02">
+<resources>
+<m:colorgroup id="1">${points.map((p) => `<m:color color="${color(p)}"/>`).join('')}</m:colorgroup>
+<object id="2" pid="1" pindex="0"><mesh>
+<vertices>${points.map(([x, y, z]) => `<vertex x="${x.toFixed(3)}" y="${y.toFixed(3)}" z="${z.toFixed(3)}"/>`).join('')}</vertices>
+<triangles>${triangles.map(([a, b, c]) => `<triangle v1="${a}" v2="${b}" v3="${c}" pid="1" p1="${a}" p2="${b}" p3="${c}"/>`).join('')}</triangles>
+</mesh></object>
+</resources>
+<build><item objectid="2"/></build>
 </model>`;
 
   return new Blob([zip('3D/3dmodel.model', new TextEncoder().encode(model))]);

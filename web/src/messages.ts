@@ -7,7 +7,7 @@ export interface Look {
 
 /** What the page asks of the worker. */
 export type Request =
-  | { type: 'open'; job: number; name: string; file: Blob; mtl?: Blob; zUp?: boolean; simplify: boolean }
+  | { type: 'open'; job: number; name: string; file: Blob; mtl?: Blob; images?: File[]; zUp?: boolean; simplify: boolean }
   | { type: 'look'; look: Look }
   | { type: 'draw'; width: number; height: number; orbit: string; samples: number }
   | { type: 'glb' }

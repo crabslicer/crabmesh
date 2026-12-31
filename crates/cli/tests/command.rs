@@ -205,3 +205,25 @@ fn help_is_not_an_error() {
         assert!(out.status.success() && String::from_utf8_lossy(&out.stdout).contains("crabmesh convert"));
     }
 }
+
+#[test]
+fn images_come_from_the_folder_of_the_mtl_only() {
+    let folder = Folder::new("images");
+    let jpeg = include_bytes!("../../crabmesh/tests/four.jpg");
+    std::fs::create_dir_all(folder.0.join("inner")).unwrap();
+    std::fs::write(folder.0.join("secret.jpg"), jpeg).unwrap();
+    std::fs::write(folder.0.join("inner/ok.jpg"), jpeg).unwrap();
+    let obj = folder.file("a.obj", "v 0 0 0\nv 1 0 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0 1\nusemtl a\nf 1/1 2/2 3/3\n");
+    let size = |image: &str| {
+        let mtl = folder.file("inner/a.mtl", &format!("newmtl a\nmap_Kd {image}\n"));
+        let out = crabmesh(&["convert", &obj, &folder.path("a.glb"), "--mtl", &mtl], "");
+        assert!(out.status.success());
+        let warned = String::from_utf8_lossy(&out.stderr).contains("left out the image");
+        let glb = std::fs::read(folder.path("a.glb")).unwrap();
+        (glb.windows(jpeg.len()).any(|w| w == jpeg), warned)
+    };
+    assert_eq!(size("ok.jpg"), (true, false));
+    assert_eq!(size("C:\\work\\ok.jpg"), (true, false));
+    assert_eq!(size("../secret.jpg"), (false, true));
+    assert_eq!(size(&folder.path("secret.jpg")), (false, true));
+}

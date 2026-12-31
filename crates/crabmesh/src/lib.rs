@@ -34,6 +34,7 @@ pub mod render;
 mod solid;
 pub mod stl;
 mod surface;
+mod texture;
 pub mod threemf;
 mod zip;
 
@@ -41,6 +42,7 @@ pub use facts::Facts;
 pub use model::{Material, Model, Part};
 pub use optimize::Simplify;
 pub use reader::Reader;
+pub use texture::{Texture, Wrap};
 pub use render::{RenderOptions, Renderer, Style, Turntable, render_png};
 
 /// The input can't be converted. Every variant is permanent: the same bytes fail the same way again.

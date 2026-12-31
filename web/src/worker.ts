@@ -9,10 +9,11 @@ let look: Look = { style: 'solid', color: '#ffffff', smooth: false };
 const answer = (message: Response, transfer: Transferable[] = []) => self.postMessage(message, { transfer });
 const bytesOf = async (file: Blob) => new Uint8Array(await file.arrayBuffer());
 
-async function read({ name, file, mtl, zUp, simplify }: Request & { type: 'open' }): Promise<Model> {
+async function read({ name, file, mtl, images, zUp, simplify }: Request & { type: 'open' }): Promise<Model> {
   // Piece by piece, so that a large file is never in memory as a whole.
   const reader = new Reader(name, mtl && (await bytesOf(mtl)), simplify);
   try {
+    for (const image of images ?? []) reader.addImage(image.name, await bytesOf(image));
     const stream = file.stream().getReader();
     for (let piece = await stream.read(); !piece.done; piece = await stream.read()) reader.push(piece.value);
   } catch (error) {
