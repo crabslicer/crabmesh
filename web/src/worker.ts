@@ -1,4 +1,4 @@
-import init, { Model, StlReader } from '../engine/crabmesh_web';
+import init, { type Model, Reader } from '../engine/crabmesh_web';
 
 import type { Look, Request, Response } from './messages';
 
@@ -10,12 +10,8 @@ const answer = (message: Response, transfer: Transferable[] = []) => self.postMe
 const bytesOf = async (file: Blob) => new Uint8Array(await file.arrayBuffer());
 
 async function read({ name, file, mtl, zUp, simplify }: Request & { type: 'open' }): Promise<Model> {
-  if (!/\.stl$/i.test(name)) {
-    return new Model(await bytesOf(file), name, mtl && (await bytesOf(mtl)), zUp, simplify);
-  }
-
   // Piece by piece, so that a large file is never in memory as a whole.
-  const reader = new StlReader(simplify);
+  const reader = new Reader(name, mtl && (await bytesOf(mtl)), simplify);
   try {
     const stream = file.stream().getReader();
     for (let piece = await stream.read(); !piece.done; piece = await stream.read()) reader.push(piece.value);
@@ -24,7 +20,7 @@ async function read({ name, file, mtl, zUp, simplify }: Request & { type: 'open'
     throw error;
   }
 
-  return reader.finish(zUp ?? false);
+  return reader.finish(zUp);
 }
 
 async function open(request: Request & { type: 'open' }): Promise<void> {

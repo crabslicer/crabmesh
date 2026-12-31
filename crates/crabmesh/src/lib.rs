@@ -17,8 +17,9 @@
 //! # Ok::<(), crabmesh::Error>(())
 //! ```
 //!
-//! For large STL files use [`stl::Reader`], which simplifies while it reads and so needs far less memory.
+//! For large files use [`Reader`], which simplifies while it reads and so needs far less memory.
 
+mod blocks;
 mod facts;
 pub mod glb;
 mod meshopt;
@@ -26,6 +27,7 @@ pub mod model;
 pub mod obj;
 pub mod optimize;
 mod paint;
+mod reader;
 pub mod render;
 pub mod stl;
 mod surface;
@@ -35,6 +37,7 @@ mod zip;
 pub use facts::Facts;
 pub use model::{Material, Model, Part};
 pub use optimize::Simplify;
+pub use reader::Reader;
 pub use render::{RenderOptions, Renderer, Style, Turntable, render_png};
 
 /// The input can't be converted. Every variant is permanent: the same bytes fail the same way again.
@@ -82,12 +85,16 @@ impl Format {
 
 /// Parse a file into a model centred on the origin. `mtl` is only used for OBJ.
 pub fn parse(bytes: &[u8], format: Format, mtl: Option<&[u8]>) -> Result<Model> {
-    let mut model = match format {
+    let model = match format {
         Format::Stl => stl::parse(bytes)?,
         Format::Obj => obj::parse(bytes, mtl)?,
         Format::ThreeMf => threemf::parse(bytes)?,
         Format::Glb => glb::read(bytes)?,
     };
+    ready(model)
+}
+
+fn ready(mut model: Model) -> Result<Model> {
     model.parts.retain(|p| !p.indices.is_empty());
     if model.parts.is_empty() {
         return err("the file contains no triangles");

@@ -9,8 +9,9 @@ use std::collections::HashMap;
 use quick_xml::events::{BytesStart, Event};
 
 use crate::{
-    Facts, Material, Model, Part, Result, err,
-    facts::Measure,
+    Facts, Material, Model, Result, Simplify,
+    blocks::Blocks,
+    err,
     model::{srgb_to_linear, usable},
     paint::Painted,
     zip::Archive,
@@ -28,39 +29,56 @@ type Transform = [[f64; 3]; 4];
 const STAY: Transform = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0; 3]];
 
 pub fn parse(bytes: &[u8]) -> Result<Model> {
-    let archive = Archive::new(bytes)?;
-    let root = root_path(&archive)?;
-    let mut package = Package { materials: vec![Material::default()], ..Package::default() };
-    package.read(&archive, &root)?;
-    // Large projects keep each object in a file of its own, and those may refer to others.
-    while let Some(path) = package.wanted.pop() {
-        if !package.files.contains_key(&path) {
-            package.read(&archive, &path)?;
+    Project::read(bytes)?.build(Blocks::new(Simplify::None))
+}
+
+/// All that the file holds. The file itself is no longer needed.
+pub(crate) struct Project {
+    package: Package,
+    settings: Settings,
+}
+
+impl Project {
+    pub fn read(bytes: &[u8]) -> Result<Self> {
+        let archive = Archive::new(bytes)?;
+        let root = root_path(&archive)?;
+        let mut package = Package { materials: vec![Material::default()], ..Package::default() };
+        package.read(&archive, &root)?;
+        // Large projects keep each object in a file of its own, and those may refer to others.
+        while let Some(path) = package.wanted.pop() {
+            if !package.files.contains_key(&path) {
+                package.read(&archive, &path)?;
+            }
         }
+
+        let settings = Settings::read(&archive, &mut package);
+        Ok(Self { package, settings })
     }
 
-    let settings = Settings::read(&archive, &mut package);
-    let (materials, palette) = reduce(std::mem::take(&mut package.materials));
-    let mut scene = Scene {
-        package: &package,
-        palette: &palette,
-        settings: &settings,
-        parts: Vec::new(),
-        part_of: HashMap::new(),
-        measure: Measure::default(),
-        triangles: 0,
-        visits: 0,
-    };
-    let unit = package.unit;
-    let scale = [[unit, 0.0, 0.0], [0.0, unit, 0.0], [0.0, 0.0, unit], [0.0; 3]];
-    for item in &package.items {
-        scene.place(item, &scale, 0, 0)?;
+    pub fn build(self, blocks: Blocks) -> Result<Model> {
+        let Self { mut package, settings } = self;
+        let (materials, palette) = reduce(std::mem::take(&mut package.materials));
+        let mut scene = Scene {
+            package: &package,
+            palette: &palette,
+            settings: &settings,
+            blocks,
+            part_of: HashMap::new(),
+            triangles: 0,
+            visits: 0,
+        };
+        let unit = package.unit;
+        let scale = [[unit, 0.0, 0.0], [0.0, unit, 0.0], [0.0, 0.0, unit], [0.0; 3]];
+        for item in &package.items {
+            scene.place(item, &scale, 0, 0)?;
+        }
+        if package.lattice && scene.blocks.measure.triangles() == 0 {
+            return err("the 3MF describes its shape as a beam lattice, which isn't supported");
+        }
+        let mut model = scene.blocks.finish(materials);
+        model.facts = Facts { unit: Some("mm"), ..model.facts };
+        Ok(model)
     }
-    if package.lattice && scene.parts.is_empty() {
-        return err("the 3MF describes its shape as a beam lattice, which isn't supported");
-    }
-    let facts = Facts { unit: Some("mm"), ..scene.measure.finish() };
-    Ok(Model { parts: scene.parts, materials, facts })
 }
 
 /// The package says which of its files is the model.
@@ -480,9 +498,8 @@ struct Scene<'a> {
     package: &'a Package,
     palette: &'a [u32],
     settings: &'a Settings,
-    parts: Vec<Part>,
+    blocks: Blocks,
     part_of: HashMap<u32, usize>,
-    measure: Measure,
     /// Triangles placed so far, or as much work in vertices.
     triangles: usize,
     visits: usize,
@@ -533,10 +550,13 @@ impl Scene<'_> {
         for corners in &object.triangles {
             let points = corners.map(|c| apply(transform, object.positions[c as usize]));
             if points.iter().all(usable) {
-                self.measure.triangle(points);
+                self.blocks.measure.triangle(points);
             }
         }
-        self.measure.end_body();
+        self.blocks.measure.end_body();
+        if self.blocks.only_measures() {
+            return;
+        }
 
         // Paint cuts triangles into smaller ones.
         let painted = (!object.paint.is_empty() && self.settings.filaments.len() > 1)
@@ -569,10 +589,8 @@ impl Scene<'_> {
         for run in order.chunk_by(|&a, &b| material(a) == material(b)) {
             let material = material(run[0]);
             let part = *self.part_of.entry(material).or_insert_with(|| {
-                self.parts.push(Part { material: material as usize, ..Part::default() });
-                self.parts.len() - 1
+                self.blocks.add_part(material as usize, false)
             });
-            let part = &mut self.parts[part];
             for &i in run {
                 let mut corners = corners(i);
                 if mirrored {
@@ -582,13 +600,15 @@ impl Scene<'_> {
                 if !points.iter().all(usable) {
                     continue;
                 }
-                for (corner, point) in corners.into_iter().zip(points) {
-                    let index = &mut moved[corner as usize];
+                let corners: [u32; 3] = std::array::from_fn(|k| {
+                    let index = &mut moved[corners[k] as usize];
                     if *index == NEW {
-                        *index = part.positions.len() as u32;
-                        part.positions.push(point);
+                        *index = self.blocks.vertex(part, points[k], None);
                     }
-                    part.indices.push(*index);
+                    *index
+                });
+                if self.blocks.triangle(part, corners) {
+                    moved.fill(NEW);
                 }
             }
             if run.len() < order.len() {

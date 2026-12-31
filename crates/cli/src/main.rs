@@ -1,7 +1,7 @@
 use std::io::{Read, Write};
 use std::process::ExitCode;
 
-use crabmesh::{Format, Model, Facts, RenderOptions, Renderer, Simplify, Turntable, glb, parse, render_png, stl};
+use crabmesh::{Format, Facts, Model, Reader, RenderOptions, Renderer, Simplify, Turntable, glb, render_png};
 
 const HELP: &str = "\
 Convert STL/OBJ/3MF to GLB and render thumbnails.
@@ -125,11 +125,8 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
     };
     let load = || -> Result<Model, Failure> {
         let (format, z_up) = kind()?;
-        let mut model = if format == Format::Stl {
-            read_stl(input, if command == "convert" { simplify } else { Simplify::None })?
-        } else {
-            parse(&read(input)?, format, mtl.as_deref())?
-        };
+        let simplify = if command == "convert" { simplify } else { Simplify::None };
+        let mut model = feed(input, Reader::new(format, simplify, mtl.as_deref()))?.finish()?;
         if z_up {
             model.z_up_to_y_up();
         }
@@ -159,11 +156,7 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
         "turntable" => write(output, &Renderer::new(&load()?).turntable_png(&render, turn)?)?,
         "info" => {
             let (format, z_up) = kind()?;
-            let mut facts = if format == Format::Stl {
-                feed_stl(input, stl::Reader::facts_only())?.finish_facts()?
-            } else {
-                parse(&read(input)?, format, None)?.facts
-            };
+            let mut facts = feed(input, Reader::facts_only(format))?.finish_facts()?;
             if z_up {
                 facts.size.swap(1, 2);
             }
@@ -196,13 +189,7 @@ fn describe(facts: &Facts, as_json: bool) -> String {
     )
 }
 
-fn read_stl(path: &str, simplify: Simplify) -> Result<Model, Failure> {
-    let mut model = feed_stl(path, stl::Reader::new(simplify))?.finish()?;
-    model.center();
-    Ok(model)
-}
-
-fn feed_stl(path: &str, mut reader: stl::Reader) -> Result<stl::Reader, Failure> {
+fn feed(path: &str, mut reader: Reader) -> Result<Reader, Failure> {
     let failed = |e| Failure::Io(format!("could not read {path}: {e}"));
     let mut file: Box<dyn Read> =
         if path == "-" { Box::new(std::io::stdin()) } else { Box::new(std::fs::File::open(path).map_err(failed)?) };

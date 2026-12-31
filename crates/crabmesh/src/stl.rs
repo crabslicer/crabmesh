@@ -2,16 +2,8 @@
 
 use std::collections::HashMap;
 
-use meshopt_rs::simplify::{SimplificationOptions, simplify};
+use crate::{Facts, Material, Model, Result, Simplify, blocks::Blocks, err, model::usable};
 
-use crate::{Facts, Material, Model, Part, Result, Simplify, err, facts::Measure, model::usable};
-
-/// Triangles collected before they are simplified. Bounds the peak: the simplifier needs roughly
-/// 100 bytes per triangle it works on.
-const BLOCK: usize = 500_000;
-/// How far that first pass may move the surface, relative to the model. Small, since only the final
-/// pass sees the whole model and can judge where detail matters.
-const BLOCK_ERROR: f32 = 0.001;
 /// Enough bytes to tell binary from text.
 const SNIFF: usize = 1024;
 
@@ -34,42 +26,26 @@ pub struct Reader {
     pending: Vec<u8>,
     /// Corners of the ASCII facet being read.
     facet: Vec<[f32; 3]>,
-    /// Share of triangles to keep per block; `None` keeps everything.
-    ratio: Option<f32>,
-    block: Part,
     seen: HashMap<[u32; 3], u32>,
-    done: Part,
-    measure: Measure,
-    only_measure: bool,
+    blocks: Blocks,
 }
 
 impl Reader {
     /// `simplify` must be what is later passed to [`Model::optimize`], which finishes the job.
     pub fn new(simplify: Simplify) -> Self {
-        // Leave the final pass some triangles to choose from.
-        let ratio = match simplify {
-            Simplify::None => None,
-            // Anything that fills a block is in the largest tier, which keeps 20%.
-            Simplify::Auto => Some(0.25),
-            Simplify::To { ratio, .. } => Some(ratio * 1.25).filter(|r| *r < 1.0),
-        };
-        Self {
-            kind: Kind::Unknown,
-            pending: Vec::new(),
-            facet: Vec::new(),
-            ratio,
-            block: Part::default(),
-            seen: HashMap::new(),
-            done: Part::default(),
-            measure: Measure::default(),
-            only_measure: false,
-        }
+        let mut blocks = Blocks::new(simplify);
+        blocks.add_part(0, false);
+        Self::with(blocks)
+    }
+
+    fn with(blocks: Blocks) -> Self {
+        Self { kind: Kind::Unknown, pending: Vec::new(), facet: Vec::new(), seen: HashMap::new(), blocks }
     }
 
     /// Reads the facts and keeps no geometry, so memory stays the same however large the file is. End with
     /// [`finish_facts`](Self::finish_facts).
     pub fn facts_only() -> Self {
-        Self { only_measure: true, ..Self::new(Simplify::None) }
+        Self::with(Blocks::only_measure())
     }
 
     pub fn push(&mut self, bytes: &[u8]) -> Result<()> {
@@ -86,21 +62,15 @@ impl Reader {
 
     pub fn finish_facts(mut self) -> Result<Facts> {
         self.end()?;
-        Ok(self.measure.finish())
+        Ok(self.blocks.facts())
     }
 
     pub fn finish(mut self) -> Result<Model> {
         self.end()?;
-        if self.only_measure {
+        if self.blocks.only_measures() {
             return err("this reader only measures, and has no model to give");
         }
-        let part = if self.done.indices.is_empty() {
-            self.block
-        } else {
-            self.flush();
-            self.done
-        };
-        Ok(Model { parts: vec![part], materials: vec![Material::default()], facts: self.measure.finish() })
+        Ok(self.blocks.finish(vec![Material::default()]))
     }
 
     fn end(&mut self) -> Result<()> {
@@ -111,7 +81,7 @@ impl Reader {
         if matches!(self.kind, Kind::Binary { left: 1.. }) {
             return err("the STL is truncated: it holds fewer triangles than it says");
         }
-        if self.measure.triangles() == 0 {
+        if self.blocks.measure.triangles() == 0 {
             return err("the STL contains no triangles");
         }
         Ok(())
@@ -192,45 +162,16 @@ impl Reader {
         if !corners.iter().all(usable) {
             return;
         }
-        self.measure.triangle(corners);
-        if self.only_measure {
+        self.blocks.measure.triangle(corners);
+        if self.blocks.only_measures() {
             return;
         }
-        for p in corners {
+        let corners = corners.map(|p| {
             let p = p.map(|c| c + 0.0); // -0.0 equals 0.0 but has different bits
-            let positions = &mut self.block.positions;
-            let index = *self.seen.entry(p.map(f32::to_bits)).or_insert_with(|| {
-                positions.push(p);
-                positions.len() as u32 - 1
-            });
-            self.block.indices.push(index);
+            *self.seen.entry(p.map(f32::to_bits)).or_insert_with(|| self.blocks.vertex(0, p, None))
+        });
+        if self.blocks.triangle(0, corners) {
+            self.seen.clear();
         }
-        if self.ratio.is_some() && self.block.indices.len() >= BLOCK * 3 {
-            self.flush();
-        }
-    }
-
-    /// Simplify the block and move what is left of it to `done`.
-    fn flush(&mut self) {
-        let Part { positions, indices, .. } = &mut self.block;
-        let extent = self.measure.extent().into_iter().fold(0.0, f32::max);
-        // The block's border is where it meets other blocks, so it has to stay exactly as it is.
-        let options = SimplificationOptions::SimplifyLockBorder | SimplificationOptions::SimplifyErrorAbsolute;
-        let goal = (indices.len() as f32 / 3.0 * self.ratio.unwrap_or(1.0)) as usize * 3;
-        let mut kept = vec![0; indices.len()];
-        let len = simplify(&mut kept, indices, positions, goal, extent * BLOCK_ERROR, options, None);
-
-        let mut remap = vec![u32::MAX; positions.len()];
-        for &i in &kept[..len] {
-            let to = &mut remap[i as usize];
-            if *to == u32::MAX {
-                *to = self.done.positions.len() as u32;
-                self.done.positions.push(positions[i as usize]);
-            }
-            self.done.indices.push(*to);
-        }
-        positions.clear();
-        indices.clear();
-        self.seen.clear();
     }
 }

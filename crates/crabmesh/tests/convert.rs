@@ -1,4 +1,4 @@
-use crabmesh::{Format, Model, RenderOptions, Simplify, glb, parse, render::render_rgba, render_png, stl};
+use crabmesh::{Format, Model, Reader, RenderOptions, Simplify, glb, parse, render::render_rgba, render_png, stl};
 
 /// A wavy grid: `n`×`n` quads, big enough to simplify.
 fn grid(n: usize) -> Vec<[[f32; 3]; 3]> {
@@ -136,9 +136,12 @@ fn obj_quads_relative_indices_and_materials() {
 #[test]
 fn obj_normals_are_kept_only_when_they_fit_the_shape() {
     let flat = "v 0 0 0\nv 1 0 0\nv 0 1 0\nvn 0 0 1\nvn 1 0 0\n";
-    let good = parse(format!("{flat}f 1//1 2//1 3//1\n").as_bytes(), Format::Obj, None).unwrap();
+    let curved = format!("{flat}vn 0.3 0 1\nf 1//1 2//3 3//1\n");
+    let good = parse(curved.as_bytes(), Format::Obj, None).unwrap();
     assert!(good.parts[0].normals.is_some());
-    let bad = parse(format!("{flat}f 1//2 2//2 3//2\n").as_bytes(), Format::Obj, None).unwrap();
+    let needless = parse(format!("{flat}f 1//1 2//1 3//1\n").as_bytes(), Format::Obj, None).unwrap();
+    assert!(needless.parts[0].normals.is_none(), "it looks flat without them too");
+    let bad = parse(format!("{flat}vn 1 0.1 0\nf 1//2 2//3 3//2\n").as_bytes(), Format::Obj, None).unwrap();
     assert!(bad.parts[0].normals.is_none());
 }
 
@@ -226,5 +229,117 @@ fn orbit_follows_model_viewer() {
     assert_eq!(o.clone().with_orbit("auto auto auto").unwrap(), o);
     for bad in ["", "30 70", "30deg", "30deg 70deg 2m", "NaNdeg 1deg"] {
         assert!(o.clone().with_orbit(bad).is_err(), "{bad}");
+    }
+}
+
+/// Reads in pieces that end anywhere, and simplifies.
+fn simplified(file: &[u8], format: Format, mtl: Option<&[u8]>) -> Model {
+    let mut reader = Reader::new(format, Simplify::Auto, mtl);
+    file.chunks(99_991).for_each(|p| reader.push(p).unwrap());
+    let m = reader.finish().unwrap();
+    assert!(m.triangle_count() < m.facts.triangles / 3, "simplified on the way in");
+    m
+}
+
+/// A closed ring with a wavy surface, 1.2 million triangles, as the lines of an OBJ.
+fn ring(face: impl Fn(usize, [usize; 3]) -> String) -> String {
+    const W: usize = 1000;
+    const H: usize = 600;
+    let turn = std::f32::consts::TAU;
+    let mut text = String::new();
+    for (i, j) in (0..W * H).map(|k| (k / H, k % H)) {
+        let (u, v) = (i as f32 / W as f32 * turn, j as f32 / H as f32 * turn);
+        let r = 12.0 + 0.5 * (9.0 * u).sin() * (5.0 * v).cos();
+        let c = 40.0 + r * v.cos();
+        text += &format!("v {} {} {}\n", c * u.cos(), c * u.sin(), r * v.sin());
+    }
+    for (i, j) in (0..W * H).map(|k| (k / H, k % H)) {
+        let at = |i: usize, j: usize| i % W * H + j % H + 1;
+        let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1));
+        text += &face(i * 3 / W, [a, b, c]);
+        text += &face(i * 3 / W, [a, c, d]);
+    }
+    text
+}
+
+/// Still closed after it went through a GLB, whose reader measures the simplified model.
+fn assert_closed(m: &mut Model) {
+    let before = m.facts;
+    m.optimize(Simplify::Auto);
+    assert!(m.triangle_count() <= before.triangles / 5 + 3);
+    let after = parse(&glb::write(m, false), Format::Glb, None).unwrap().facts;
+    assert!(before.watertight && after.watertight, "no cracks between blocks or parts");
+    let ratio = after.volume.unwrap() / before.volume.unwrap();
+    assert!((ratio - 1.0).abs() < 0.002, "{ratio}");
+}
+
+#[test]
+fn large_obj_is_simplified_in_blocks() {
+    let text = ring(|third, [a, b, c]| format!("usemtl m{third}\nf {a} {b} {c}\n"));
+    let mtl = b"newmtl m0\nKd 1 0 0\nnewmtl m1\nKd 0 1 0\nnewmtl m2\nKd 0 0 1\n";
+    let mut m = simplified(text.as_bytes(), Format::Obj, Some(mtl));
+    assert_eq!(m.facts, parse(text.as_bytes(), Format::Obj, None).unwrap().facts);
+    assert_eq!(m.parts.len(), 3);
+    assert_closed(&mut m);
+
+    let mut facts = Reader::facts_only(Format::Obj);
+    facts.push(text.as_bytes()).unwrap();
+    assert_eq!(facts.finish_facts().unwrap(), m.facts);
+}
+
+#[test]
+fn large_obj_keeps_smooth_normals_and_drops_flat_ones() {
+    // A normal for each point, straight out of the ring's core; the waves are too low to matter.
+    let text = ring(|_, [a, b, c]| format!("f {a}//{a} {b}//{b} {c}//{c}\n"));
+    let normals: String = (0..600_000)
+        .map(|k| {
+            let turn = std::f32::consts::TAU;
+            let (u, v) = ((k / 600) as f32 / 1000.0 * turn, (k % 600) as f32 / 600.0 * turn);
+            format!("vn {} {} {}\n", v.cos() * u.cos(), v.cos() * u.sin(), v.sin())
+        })
+        .collect();
+    let mut m = simplified((normals + &text).as_bytes(), Format::Obj, None);
+    assert_closed(&mut m);
+    let part = &m.parts[0];
+    for (p, n) in part.positions.iter().zip(part.normals.as_ref().unwrap()) {
+        let len = p[0].hypot(p[1]);
+        let core = [p[0] / len * 40.0, p[1] / len * 40.0, 0.0];
+        let out: f32 = (0..3).map(|i| (p[i] - core[i]) * n[i]).sum();
+        assert!(out > 11.0, "normals stay with their points");
+    }
+
+    // The same normal at all corners of a triangle is what it looks like anyway.
+    let flat = ring(|_, [a, b, c]| format!("vn 0 0 1\nf {a}//-1 {b}//-1 {c}//-1\n"));
+    let mut m = simplified(flat.as_bytes(), Format::Obj, None);
+    assert!(m.parts.iter().all(|p| p.normals.is_none()));
+    assert_closed(&mut m);
+}
+
+#[test]
+fn obj_pieces_can_be_any_size() {
+    let text = CUBE.replace('\n', "\r\n") + "f 1 \\\r\n2 \\\n3\r\n# \u{e9}\nf 1 2 4";
+    let read = |piece: usize| {
+        let mut reader = Reader::new(Format::Obj, Simplify::None, Some(MTL));
+        text.as_bytes().chunks(piece).for_each(|p| reader.push(p).unwrap());
+        glb::write(&reader.finish().unwrap(), false)
+    };
+    let whole = read(usize::MAX);
+    assert_eq!(whole, glb::write(&parse(text.as_bytes(), Format::Obj, Some(MTL)).unwrap(), false));
+    for piece in [1, 2, 3, 7, 50] {
+        assert_eq!(read(piece), whole, "{piece}");
+    }
+}
+
+#[test]
+fn readers_need_triangles() {
+    for (format, file) in [(Format::Obj, "v 0 0 0\n"), (Format::Stl, ""), (Format::ThreeMf, ""), (Format::Glb, "")] {
+        for piece in ["", file] {
+            let mut reader = Reader::new(format, Simplify::Auto, None);
+            let _ = reader.push(piece.as_bytes());
+            assert!(reader.finish().is_err());
+            let mut reader = Reader::facts_only(format);
+            let _ = reader.push(piece.as_bytes());
+            assert!(reader.finish_facts().is_err());
+        }
     }
 }

@@ -92,17 +92,19 @@ let file = glb::write(&model, true);
 let picture = render_png(&model, &RenderOptions::default())?;
 ```
 
+For large files, give the pieces to a `Reader` instead of calling `parse`, and they are simplified on the way.
+
 From JavaScript, with the module that `web/build-engine.sh` makes:
 
 ```js
-import init, { StlReader } from './engine/crabmesh_web.js';
+import init, { Reader } from './engine/crabmesh_web.js';
 
 await init();
 
-const reader = new StlReader(true); // true: simplify
+const reader = new Reader(file.name, undefined, true); // materials of an OBJ, and whether to simplify
 for await (const piece of file.stream()) reader.push(piece);
 
-const model = reader.finish(false); // false: Y is up
+const model = reader.finish(); // or finish(true) when Z is up
 const glb = model.toGlb(true);
 model.setLook('edges', '#e2562c', false); // style, colour, smooth
 const png = model.toPng(800, 600, '30deg 70deg auto');
@@ -114,9 +116,9 @@ model.free();
 
 **Reads**
 
-| | |
+| Format | What is read |
 |---|---|
-| **STL** | Binary and text, as a stream, simplified while it is read. |
+| **STL** | Binary and text. |
 | **OBJ** | Polygons, normals, and colours, opacity, metalness and roughness from an MTL file. |
 | **3MF** | Everything on the build plate, in place: copies, assemblies, mirrored parts and projects of several files. All units, as millimetres. Colours for objects and triangles, also mixed and layered ones. |
 | **OrcaSlicer and Bambu Studio projects** | The filament colour of each object and part, and colours painted on with the brush. Modifiers, negative parts and support shapes are left out. |
@@ -124,6 +126,7 @@ model.free();
 
 **Converts to GLB**
 
+- Simplifies STL, OBJ and 3MF while they are read, so that large files need [little memory](#large-files-little-memory).
 - Welds, simplifies and reorders triangles. By itself it decides how many to keep; you can also give a share, or keep all.
 - Quantizes positions and compresses with meshopt, or writes plain GLB for readers without it.
 - Keeps borders between colours in place, so that no cracks open.
@@ -140,7 +143,7 @@ model.free();
 **Measures**
 
 - Triangles, size, surface area, volume and whether the model is watertight, all of the original file.
-- STL of any size in about 2 MB of memory. As text, or as JSON for other programs.
+- STL of any size in about 2 MB of memory, and an OBJ of 84 MB in 16. As text, or as JSON for other programs.
 
 **Runs**
 
@@ -167,6 +170,19 @@ open. Only what is left is kept for a last pass over the whole model. That works
 near each other in the file, as they usually are; the last row is what happens when they are not. With `--simplify none`
 every triangle is kept, and needs its memory.
 
+OBJ and 3MF are simplified the same way. For the same model of 2.2 million triangles, before and after that was added:
+
+| | All at once | While reading |
+|---|---|---|
+| **OBJ**, 84 MB | 401 MB | 132 MB |
+| **OBJ with smooth normals**, 167 MB | 683 MB | 164 MB |
+| **OBJ with flat normals**, 168 MB | 2181 MB | 247 MB |
+| **3MF**, 34 MB | 218 MB | 194 MB |
+| **3MF**, 81 MB, 5.2 million triangles | 519 MB | 365 MB |
+
+3MF gains least, since the file and its untouched meshes have to stay in memory: it only tells where objects go after
+listing them. For an OBJ it is the points and normals that stay, since any later face may refer to them.
+
 ## What's in this repository
 
 | | |
@@ -182,7 +198,6 @@ The library keeps no global state and touches no files or network.
 Everything under [Features](#features) works today. Not there yet:
 
 - [ ] Packages on crates.io and npm
-- [ ] OBJ and 3MF simplified while they are read, as STL is
 - [ ] Textures, and colours that change within a triangle
 - [ ] Beam lattices in 3MF, which are left out
 - [ ] Concave OBJ polygons with more than three corners, which can come out wrong today

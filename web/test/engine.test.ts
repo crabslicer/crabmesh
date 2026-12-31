@@ -1,7 +1,7 @@
 // The WebAssembly module, used as a web page would. Needs web/engine: run build-engine.sh first.
 import { beforeAll, describe, expect, test } from 'bun:test';
 
-import init, { Model, StlReader } from '../engine/crabmesh_web';
+import init, { Model, Reader } from '../engine/crabmesh_web';
 import { SAMPLES } from '../src/samples';
 import { zip } from '../src/zip';
 
@@ -15,11 +15,11 @@ beforeAll(async () => {
   await init({ module_or_path: await Bun.file(new URL('../engine/crabmesh_web_bg.wasm', import.meta.url)).arrayBuffer() });
 });
 
-describe('StlReader', () => {
+describe('Reader', () => {
   test('gives the same GLB however the file is cut up', async () => {
     const bytes = await bytesOf(SAMPLES.gear.make());
     const convert = (piece: number) => {
-      const reader = new StlReader(true);
+      const reader = new Reader('stl', undefined, true);
       for (let at = 0; at < bytes.length; at += piece) reader.push(bytes.subarray(at, at + piece));
       const model = reader.finish(false);
       const glb = model.toGlb(true);
@@ -35,7 +35,7 @@ describe('StlReader', () => {
   test('simplifies a large model, unless told not to', async () => {
     const bytes = await bytesOf(SAMPLES.knot.make());
     const triangles = (simplify: boolean) => {
-      const reader = new StlReader(simplify);
+      const reader = new Reader('stl', undefined, simplify);
       reader.push(bytes);
       const model = reader.finish(false);
       expect(model.sourceTriangles).toBe(400_000);
@@ -49,7 +49,7 @@ describe('StlReader', () => {
   });
 
   test('throws an Error with a readable message', () => {
-    const reader = new StlReader(true);
+    const reader = new Reader('stl', undefined, true);
     reader.push(new TextEncoder().encode('junk'));
     expect(() => reader.finish(false)).toThrow('not an STL file');
   });
@@ -106,7 +106,7 @@ describe('Model', () => {
   });
 
   test('knows the original, also after simplifying', async () => {
-    const reader = new StlReader(true);
+    const reader = new Reader('stl', undefined, true);
     reader.push(await bytesOf(SAMPLES.gear.make()));
     const gear = reader.finish(false);
     expect(gear.triangles).toBeLessThan(gear.sourceTriangles);

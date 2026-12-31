@@ -2,7 +2,7 @@
 
 use std::io::Write;
 
-use crabmesh::{Format, Model, Result, Simplify, glb, parse};
+use crabmesh::{Format, Model, Reader, Result, Simplify, glb, parse};
 use flate2::{Compression, Crc, write::DeflateEncoder};
 
 const RELS: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -524,4 +524,45 @@ fn large_objects_can_be_simplified() {
     m.optimize(Simplify::Auto);
     assert_eq!(m.facts.triangles, 199_712);
     assert!(m.triangle_count() < 100_000, "{}", m.triangle_count());
+}
+
+#[test]
+fn large_objects_are_simplified_in_blocks() {
+    // A closed ring of 800,000 triangles in two colours, placed twice, once mirrored.
+    const W: usize = 1000;
+    const H: usize = 400;
+    let turn = std::f32::consts::TAU;
+    let mut text = String::from("<object id=\"1\" pid=\"5\" pindex=\"0\"><mesh><vertices>");
+    for (i, j) in (0..W * H).map(|k| (k / H, k % H)) {
+        let (u, v) = (i as f32 / W as f32 * turn, j as f32 / H as f32 * turn);
+        let c = 40.0 + 12.0 * v.cos();
+        text += &format!("<vertex x=\"{}\" y=\"{}\" z=\"{}\"/>", c * u.cos(), c * u.sin(), 12.0 * v.sin());
+    }
+    text += "</vertices><triangles>";
+    for (i, j) in (0..W * H).map(|k| (k / H, k % H)) {
+        let at = |i: usize, j: usize| i % W * H + j % H;
+        let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1));
+        for [a, b, c] in [[a, b, c], [a, c, d]] {
+            text += &format!("<triangle v1=\"{a}\" v2=\"{b}\" v3=\"{c}\" pid=\"5\" p1=\"{}\"/>", j * 2 / H);
+        }
+    }
+    text += "</triangles></mesh></object>";
+    let colours = "<basematerials id=\"5\"><base name=\"r\" displaycolor=\"#FF0000\"/><base name=\"b\" displaycolor=\"#0000FF\"/></basematerials>";
+    let root = model("", &(colours.to_owned() + &text), "<item objectid=\"1\"/><item objectid=\"1\" transform=\"-1 0 0 0 1 0 0 0 1 200 0 0\"/>");
+    let file = zip(&[("_rels/.rels", RELS), ("3D/3dmodel.model", &root)], Pack::Deflate);
+
+    let mut reader = Reader::new(Format::ThreeMf, Simplify::Auto, None);
+    file.chunks(50_000).for_each(|p| reader.push(p).unwrap());
+    let mut m = reader.finish().unwrap();
+    assert_eq!((m.facts.triangles, m.parts.len()), (4 * W * H, 2));
+    assert!(m.triangle_count() < W * H * 4 / 3, "simplified on the way in");
+    let mut facts = Reader::facts_only(Format::ThreeMf);
+    facts.push(&file).unwrap();
+    assert_eq!(facts.finish_facts().unwrap(), m.facts);
+
+    m.optimize(Simplify::Auto);
+    assert!(m.triangle_count() <= W * H * 4 / 5 + 2);
+    let after = parse(&glb::write(&m, false), Format::Glb, None).unwrap().facts;
+    assert!(m.facts.watertight && after.watertight, "no cracks between blocks or colours");
+    assert!((after.area / m.facts.area - 1.0).abs() < 0.005);
 }

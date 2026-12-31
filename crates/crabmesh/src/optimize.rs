@@ -73,7 +73,7 @@ impl Model {
 }
 
 /// Merge identical vertices, and drop the triangles that collapses.
-fn weld(part: &mut Part) {
+pub(crate) fn weld(part: &mut Part) {
     // Adding zero turns -0.0 into 0.0, which are equal but have different bits.
     let bits = |v: [f32; 3]| v.map(|c| (c + 0.0).to_bits());
     let mut seen = HashMap::with_capacity(part.positions.len() / 4);

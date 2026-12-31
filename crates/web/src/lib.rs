@@ -2,7 +2,7 @@
 
 use wasm_bindgen::prelude::*;
 
-use crabmesh::{Format, Model, RenderOptions, Renderer, Simplify, Turntable, glb, parse, stl};
+use crabmesh::{Format, Model, Reader, RenderOptions, Renderer, Simplify, Turntable, glb};
 
 /// A parsed model that stays in WebAssembly memory, so it can be drawn from many angles.
 #[wasm_bindgen(js_name = Model)]
@@ -33,13 +33,9 @@ impl JsModel {
         z_up: Option<bool>,
         simplify: bool,
     ) -> Result<JsModel, JsError> {
-        let format = Format::from_name(name).map_err(js)?;
-        let mut model = parse(bytes, format, mtl.as_deref()).map_err(js)?;
-        if z_up.unwrap_or(format.is_z_up()) {
-            model.z_up_to_y_up();
-        }
-        model.optimize(level(simplify));
-        Ok(Self::from(model))
+        let mut reader = JsReader::new(name, mtl, simplify)?;
+        reader.push(bytes)?;
+        reader.finish(z_up)
     }
 
     #[wasm_bindgen(getter, js_name = sourceTriangles)]
@@ -141,28 +137,34 @@ impl JsModel {
     }
 }
 
-/// Reads an STL piece by piece, so a large file never has to be in memory.
-#[wasm_bindgen]
-pub struct StlReader {
-    reader: stl::Reader,
+/// Reads a file piece by piece, so that a large one never has to be in memory. 3MF and GLB files do have to be, but not
+/// all of their triangles.
+#[wasm_bindgen(js_name = Reader)]
+pub struct JsReader {
+    reader: Reader,
+    format: Format,
     simplify: Simplify,
 }
 
-#[wasm_bindgen]
-impl StlReader {
+#[wasm_bindgen(js_class = Reader)]
+impl JsReader {
+    /// `name` is a file name or extension. `mtl` has the materials of an OBJ. The model is simplified unless `simplify`
+    /// is false.
     #[wasm_bindgen(constructor)]
-    pub fn new(simplify: bool) -> Self {
-        Self { reader: stl::Reader::new(level(simplify)), simplify: level(simplify) }
+    pub fn new(name: &str, mtl: Option<Vec<u8>>, simplify: bool) -> Result<JsReader, JsError> {
+        let format = Format::from_name(name).map_err(js)?;
+        let simplify = level(simplify);
+        Ok(Self { reader: Reader::new(format, simplify, mtl.as_deref()), format, simplify })
     }
 
     pub fn push(&mut self, bytes: &[u8]) -> Result<(), JsError> {
         self.reader.push(bytes).map_err(js)
     }
 
-    pub fn finish(self, z_up: bool) -> Result<JsModel, JsError> {
+    /// Without `z_up`, the format decides: Z is up in 3MF, and Y in others.
+    pub fn finish(self, z_up: Option<bool>) -> Result<JsModel, JsError> {
         let mut model = self.reader.finish().map_err(js)?;
-        model.center();
-        if z_up {
+        if z_up.unwrap_or(self.format.is_z_up()) {
             model.z_up_to_y_up();
         }
         model.optimize(self.simplify);
