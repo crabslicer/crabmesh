@@ -2,7 +2,7 @@ import type { Request } from './messages';
 
 const START = { theta: 30, phi: 65, zoom: 105 };
 /** Keeps a large, dense screen from taking seconds to draw. */
-const MOST_PIXELS = 2_500_000;
+const MOST_PIXELS = 1_500_000;
 
 /** Turns and zooms the model. The drawing itself happens in the worker. */
 export class View {
@@ -10,6 +10,7 @@ export class View {
   private drawing = false;
   private stale = false;
   private settling = 0;
+  private held = false;
   private readonly context: CanvasRenderingContext2D;
 
   constructor(
@@ -19,7 +20,16 @@ export class View {
   ) {
     this.context = canvas.getContext('2d')!;
 
-    canvas.addEventListener('pointerdown', (event) => canvas.setPointerCapture(event.pointerId));
+    canvas.addEventListener('pointerdown', (event) => {
+      canvas.setPointerCapture(event.pointerId);
+      this.held = true;
+      clearTimeout(this.settling);
+    });
+    // Also comes when the browser takes the pointer away.
+    canvas.addEventListener('lostpointercapture', () => {
+      this.held = false;
+      this.draw(true);
+    });
     canvas.addEventListener('pointermove', (event) => {
       if (canvas.hasPointerCapture(event.pointerId)) this.turn(-event.movementX * 0.4, -event.movementY * 0.4);
     });
@@ -60,11 +70,14 @@ export class View {
     this.draw();
   }
 
-  /** Draws a quick version now, and a fine one when the camera has been still for a moment. */
+  /**
+   * Draws a quick version now, and a fine one when the camera has been still for a moment. Never a fine one
+   * while the model is held: it takes long enough to be felt when the drag goes on.
+   */
   draw(fine = false): void {
     this.onTurned(this.orbit);
     clearTimeout(this.settling);
-    if (!fine) this.settling = window.setTimeout(() => this.draw(true), 150);
+    if (!fine && !this.held) this.settling = window.setTimeout(() => this.draw(true), 150);
 
     // One picture at a time, or they would queue up behind a fast drag.
     if (this.drawing) {

@@ -82,25 +82,41 @@ pub fn render_rgba(model: &Model, o: &RenderOptions) -> Result<Vec<u8>> {
     let visible = rasterize(model, &camera, w, h);
     let shadow = o.shadow.then(|| Shadow::new(model, camera.radius));
 
+    let display = Display::new();
+    let count = (samples * samples) as f32;
     let mut out = Vec::with_capacity((o.width * o.height * 4) as usize);
     for y in 0..o.height as usize {
         for x in 0..o.width as usize {
+            // Coverage is per sample, but light is worked out once per triangle in the pixel, as graphics
+            // cards do. It barely changes within a pixel, and it is the expensive part.
+            let mut lit: (u32, V3, f32) = (EMPTY, [0.0; 3], 0.0);
             // Premultiplied sum, in display space like a browser's own antialiasing.
             let mut sum = [0f32; 4];
-            for s in 0..samples * samples {
-                let (sx, sy) = (x * samples + s % samples, y * samples + s / samples);
-                let ray = camera.ray(sx as f32 + 0.5, sy as f32 + 0.5);
-                let hit = visible[sy * w + sx].1;
-                let floor = shadow.as_ref().map_or(0.0, |s| s.at(&camera, ray));
-                let (rgb, alpha) = if hit == EMPTY { ([0.0; 3], 0.0) } else { shade(model, hit, &camera, ray) };
-                for i in 0..3 {
-                    sum[i] += rgb[i] * alpha;
+            for sy in y * samples..(y + 1) * samples {
+                for sx in x * samples..(x + 1) * samples {
+                    let hit = visible[sy * w + sx].1;
+                    if hit == EMPTY {
+                        continue;
+                    }
+                    if hit != lit.0 {
+                        let ray = camera.ray(sx as f32 + 0.5, sy as f32 + 0.5);
+                        let (rgb, alpha) = shade(model, hit, &camera, ray, &display);
+                        lit = (hit, rgb, alpha);
+                    }
+                    for i in 0..3 {
+                        sum[i] += lit.1[i] * lit.2;
+                    }
+                    sum[3] += lit.2;
                 }
-                sum[3] += alpha + floor * (1.0 - alpha);
+            }
+            // The blurred shadow is even smoother: once per pixel, and only where something lets it through.
+            if let Some(shadow) = shadow.as_ref().filter(|_| sum[3] < count) {
+                let middle = |v: usize| (v * samples) as f32 + samples as f32 / 2.0;
+                sum[3] += (count - sum[3]) * shadow.at(&camera, camera.ray(middle(x), middle(y)));
             }
             let scale = if sum[3] > 0.0 { 255.0 / sum[3] } else { 0.0 };
             out.extend([sum[0], sum[1], sum[2]].map(|c| (c * scale + 0.5) as u8));
-            out.push((sum[3] / (samples * samples) as f32 * 255.0 + 0.5) as u8);
+            out.push((sum[3] / count * 255.0 + 0.5) as u8);
         }
     }
     Ok(out)
@@ -199,7 +215,18 @@ fn fill(t: [V3; 3], w: usize, h: usize, mut visit: impl FnMut(usize, usize, V3))
         [dx, dy, -(dx * a[0] + dy * a[1])]
     });
     for y in y0..y1 {
-        for x in x0..x1 {
+        // Where this row crosses the triangle, a sample wider on each side; the test below has the last word.
+        // Long thin triangles fill very little of the box around them.
+        let (mut from, mut to) = (x0 as f64, x1 as f64);
+        for [dx, dy, c] in edges {
+            let crossing = -(dy * (y as f64 + 0.5) + c) / dx - 0.5;
+            if dx > 0.0 {
+                from = from.max(crossing - 1.0);
+            } else if dx < 0.0 {
+                to = to.min(crossing + 2.0);
+            }
+        }
+        for x in from as usize..to.max(0.0) as usize {
             let b = edges.map(|e| e[0] * (x as f64 + 0.5) + e[1] * (y as f64 + 0.5) + e[2]);
             if b[0] >= 0.0 && b[1] >= 0.0 && b[2] >= 0.0 {
                 visit(x, y, b.map(|v| v as f32));
@@ -208,7 +235,7 @@ fn fill(t: [V3; 3], w: usize, h: usize, mut visit: impl FnMut(usize, usize, V3))
     }
 }
 
-fn shade(model: &Model, mut triangle: u32, camera: &Camera, ray: V3) -> (V3, f32) {
+fn shade(model: &Model, mut triangle: u32, camera: &Camera, ray: V3, display: &Display) -> (V3, f32) {
     let part = model
         .parts
         .iter()
@@ -240,7 +267,7 @@ fn shade(model: &Model, mut triangle: u32, camera: &Camera, ray: V3) -> (V3, f32
         }
     }
     let material = &model.materials[part.material];
-    (tone_map(light(material, normal, ray)), material.color[3])
+    (tone_map(light(material, normal, ray), display), material.color[3])
 }
 
 /// A virtual photo studio, fixed in the world like model-viewer's: a bright ceiling, a grey floor and
@@ -254,9 +281,14 @@ fn studio(d: V3, spread: f32) -> f32 {
     // Widening a lobe has to dim it by as much, or rough surfaces would gain light.
     let lobe = |(dir, power): &(V3, f32)| {
         let energy = (0.30 * sharpness).min(1.6);
-        power * energy * ((dot(d, *dir) - 1.0) * sharpness).exp()
+        power * energy * falloff((dot(d, *dir) - 1.0) * sharpness)
     };
     sky + BOXES.iter().map(lobe).sum::<f32>()
+}
+
+/// Close to `exp` for negative numbers, and several times faster in WebAssembly, which has no such instruction.
+fn falloff(x: f32) -> f32 {
+    (0..8).fold(1.0 + x / 256.0, |v, _| v * v)
 }
 
 fn light(m: &Material, n: V3, ray: V3) -> V3 {
@@ -273,7 +305,7 @@ fn light(m: &Material, n: V3, ray: V3) -> V3 {
 }
 
 /// Khronos PBR Neutral, model-viewer's default, then sRGB.
-fn tone_map(c: V3) -> V3 {
+fn tone_map(c: V3, display: &Display) -> V3 {
     const START: f32 = 0.8 - 0.04;
     const DESATURATION: f32 = 0.15;
     let low = c[0].min(c[1]).min(c[2]);
@@ -286,10 +318,27 @@ fn tone_map(c: V3) -> V3 {
         let g = 1.0 - 1.0 / (DESATURATION * (peak - new_peak) + 1.0);
         c = c.map(|v| v * new_peak / peak * (1.0 - g) + new_peak * g);
     }
-    c.map(|v| {
-        let v = v.clamp(0.0, 1.0);
-        if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
-    })
+    c.map(|v| display.encode(v))
+}
+
+/// Linear light to sRGB by table: `powf` for every pixel is slow in WebAssembly.
+struct Display([f32; Display::STEPS + 2]);
+
+impl Display {
+    const STEPS: usize = 2048;
+
+    fn new() -> Self {
+        Self(std::array::from_fn(|i| {
+            let v = i as f32 / Self::STEPS as f32;
+            if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
+        }))
+    }
+
+    fn encode(&self, v: f32) -> f32 {
+        let at = v.clamp(0.0, 1.0) * Self::STEPS as f32;
+        let i = at as usize;
+        self.0[i] + (self.0[i + 1] - self.0[i]) * (at - i as f32)
+    }
 }
 
 /// The model's outline seen from above, blurred, lying on the floor beneath it.
