@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "sh build-engine.sh && vite",
     "build": "sh build-engine.sh && tsc && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test": "sh build-engine.sh && bun test"
   },
   "devDependencies": {
     "typescript": "^7.1.2",

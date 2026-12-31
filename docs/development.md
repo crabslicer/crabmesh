@@ -8,6 +8,8 @@ cargo test --release --workspace
 
 Without `--release` the same tests pass, but the one with 1.6 million triangles is slow.
 
+The JavaScript module has its own tests. They need what the demo needs, below, and run with `bun run test` in `web`.
+
 ## Run the demo
 
 You also need [Bun](https://bun.sh).
