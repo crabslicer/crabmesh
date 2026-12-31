@@ -1,10 +1,17 @@
 <div align="center">
-  <img src="docs/logo.svg" alt="" width="180">
+  <a href="https://srs.github.io/crabmesh/">
+    <img src="docs/logo.svg" alt="" width="180">
+  </a>
   <h1>CrabMesh</h1>
   <p><strong>Turns STL and OBJ into small GLB files, and takes their picture. In the browser, on servers and on the command line.</strong></p>
 
   <p>
-    <a href="#quickstart"><strong>Quickstart</strong></a> ·
+    <a href="https://github.com/srs/crabmesh/actions/workflows/demo.yml"><img src="https://img.shields.io/github/actions/workflow/status/srs/crabmesh/demo.yml?branch=main&label=tests" alt="Tests"></a>
+    <a href="#licence"><img src="https://img.shields.io/badge/licence-MIT_or_Apache--2.0-e2562c" alt="Licence: MIT or Apache-2.0"></a>
+  </p>
+
+  <p>
+    <a href="https://srs.github.io/crabmesh/"><strong>Try the demo</strong></a> ·
     <a href="#large-files-little-memory"><strong>Memory</strong></a> ·
     <a href="#where-it-stands"><strong>Status</strong></a> ·
     <a href="docs/development.md"><strong>Development</strong></a>
@@ -33,17 +40,19 @@ browser, no graphics card and no C++ code, so it runs wherever Rust or WebAssemb
 
 ## Quickstart
 
+[Open the demo](https://srs.github.io/crabmesh/) and drop in an STL or OBJ file.
+
 On the command line:
 
 ```bash
-cargo install --path crates/cli
+cargo install --git https://github.com/srs/crabmesh crabmesh-cli
 crabmesh convert part.stl part.glb --thumbnail part.png
 crabmesh thumbnail part.glb part.png --orbit '30deg 70deg auto'
 ```
 
 `--orbit` takes a camera as model-viewer writes it. `crabmesh --help` lists the rest.
 
-From Rust:
+From Rust, after `cargo add --git https://github.com/srs/crabmesh crabmesh`:
 
 ```rust
 use crabmesh::{Format, RenderOptions, Simplify, glb, parse, render_png};
