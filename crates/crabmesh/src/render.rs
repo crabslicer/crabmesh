@@ -233,6 +233,14 @@ impl<'m> Renderer<'m> {
         let shadow = o.shadow.then(|| self.shadow.get_or_init(|| Shadow::new(model, camera.radius)));
         let paint = Paint {
             model,
+            ends: model
+                .parts
+                .iter()
+                .scan(0, |end, p| {
+                    *end += p.indices.len() as u32 / 3;
+                    Some(*end)
+                })
+                .collect(),
             camera: &camera,
             materials: model.materials.iter().map(|m| tint(m, o.color)).collect(),
             normals: o.smooth.then(|| &self.normals.get_or_init(|| surface::smooth_normals(model))[..]),
@@ -497,6 +505,8 @@ fn fill(t: [V3; 3], w: usize, h: usize, mut visit: impl FnMut(usize, usize, V3))
 /// Everything that decides the colour of a triangle.
 struct Paint<'a> {
     model: &'a Model,
+    /// How many triangles there are up to the end of each part.
+    ends: Vec<u32>,
     camera: &'a Camera,
     materials: Vec<Material>,
     /// For all triangles across parts, when shading smoothly.
@@ -506,19 +516,9 @@ struct Paint<'a> {
 
 impl Paint<'_> {
     fn shade(&self, id: u32, ray: V3) -> (V3, f32) {
-        let mut triangle = id;
-        let part = self
-            .model
-            .parts
-            .iter()
-            .find(|p| {
-                let count = p.indices.len() as u32 / 3;
-                let found = triangle < count;
-                triangle -= if found { 0 } else { count };
-                found
-            })
-            .expect("ids come from the same parts");
-        let at = triangle as usize * 3;
+        let which = self.ends.partition_point(|&end| end <= id);
+        let part = &self.model.parts[which];
+        let at = (id - which.checked_sub(1).map_or(0, |i| self.ends[i])) as usize * 3;
         let corners: [usize; 3] = std::array::from_fn(|i| part.indices[at + i] as usize);
         let [a, b, c] = corners.map(|i| part.positions[i]);
         let face = cross(sub(b, a), sub(c, a));

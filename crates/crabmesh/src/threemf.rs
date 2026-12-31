@@ -1,7 +1,7 @@
 //! 3MF: a ZIP with XML inside, as 3D printing programs write it.
 //!
 //! Reads every object that the file places on the build plate, with its colours. Lengths become millimetres.
-//! Textures, blended colours, beam lattices and slices are ignored.
+//! Triangles take the colour of their first corner. Textures, beam lattices and slices are ignored.
 
 use std::collections::HashMap;
 
@@ -17,6 +17,8 @@ use crate::{
 /// One object can be placed many times, and those can be placed again: a tiny file can ask for billions.
 const MOST_TRIANGLES: usize = 20_000_000;
 const DEEPEST: usize = 32;
+/// Scans can have a colour for each triangle. Every material is a part of its own, so those would become huge.
+const MOST_MATERIALS: usize = 256;
 
 /// Rows of a 4×3 matrix, for points written as rows.
 type Transform = [[f64; 3]; 4];
@@ -35,8 +37,10 @@ pub fn parse(bytes: &[u8]) -> Result<Model> {
         }
     }
 
+    let (materials, palette) = reduce(std::mem::take(&mut package.materials));
     let mut scene = Scene {
         package: &package,
+        palette: &palette,
         parts: Vec::new(),
         part_of: HashMap::new(),
         measure: Measure::default(),
@@ -48,8 +52,11 @@ pub fn parse(bytes: &[u8]) -> Result<Model> {
     for item in &package.items {
         scene.place(item, &scale, 0)?;
     }
+    if package.lattice && scene.parts.is_empty() {
+        return err("the 3MF describes its shape as a beam lattice, which isn't supported");
+    }
     let facts = Facts { unit: Some("mm"), ..scene.measure.finish() };
-    Ok(Model { parts: scene.parts, materials: package.materials, facts })
+    Ok(Model { parts: scene.parts, materials, facts })
 }
 
 /// The package says which of its files is the model.
@@ -96,7 +103,8 @@ struct Package {
     /// In millimetres.
     unit: f64,
     materials: Vec<Material>,
-    material_of: HashMap<(String, String), u32>,
+    material_of: HashMap<(String, [u32; 4]), u32>,
+    lattice: bool,
 }
 
 impl Package {
@@ -106,6 +114,9 @@ impl Package {
         // The colours that triangles pick from, by the number of their group.
         let mut groups: HashMap<u32, Vec<u32>> = HashMap::new();
         let mut group = 0;
+        // What the current group mixes: base materials, or whole groups on top of each other.
+        let mut mixed: Vec<u32> = Vec::new();
+        let mut multiply: Vec<bool> = Vec::new();
         let mut current: Option<(u32, Object)> = None;
         let mut complete = false;
 
@@ -151,9 +162,38 @@ impl Package {
                 name @ ("base" | "color") => {
                     let (key, label) = if name == "base" { ("displaycolor", "name") } else { ("color", "") };
                     let (color, label) = (attribute(tag, key)?, attribute(tag, label)?);
-                    let material = self.material(color.unwrap_or_default(), label.unwrap_or_default())?;
+                    let material = self.material(label.unwrap_or_default(), color_of(&color.unwrap_or_default())?);
                     groups.entry(group).or_default().push(material);
                 }
+                "compositematerials" => {
+                    group = required(tag, "id")?;
+                    let base = required(tag, "matid")?;
+                    mixed = numbers(tag, "matindices")?.into_iter().map(|i| pick(&groups, base, i)).collect();
+                    groups.insert(group, Vec::new());
+                }
+                "composite" => {
+                    let shares: Vec<f32> = numbers(tag, "values")?;
+                    let color = self.mix(&mixed, &shares);
+                    let material = color.map_or(0, |c| self.material(String::new(), c));
+                    groups.entry(group).or_default().push(material);
+                }
+                "multiproperties" => {
+                    group = required(tag, "id")?;
+                    mixed = numbers(tag, "pids")?;
+                    let methods = attribute(tag, "blendmethods")?.unwrap_or_default();
+                    multiply = methods.split_ascii_whitespace().map(|m| m == "multiply").collect();
+                    groups.insert(group, Vec::new());
+                }
+                "multi" => {
+                    let picked: Vec<u32> = numbers(tag, "pindices")?;
+                    let layers = mixed.iter().enumerate().map(|(layer, &group)| {
+                        let material = pick(&groups, group, picked.get(layer).copied().unwrap_or(0));
+                        (material, layer > 0 && multiply.get(layer - 1).copied().unwrap_or(false))
+                    });
+                    let material = self.stack(layers);
+                    groups.entry(group).or_default().push(material);
+                }
+                "beamlattice" => self.lattice = true,
                 "object" => {
                     let mut object = Object {
                         helper: attribute(tag, "type")?.is_some_and(|t| t == "other"),
@@ -196,24 +236,97 @@ impl Package {
         Ok(())
     }
 
-    /// The number of the material with this colour, such as `#E2562C` or, with opacity, `#E2562CFF`.
-    fn material(&mut self, color: String, name: String) -> Result<u32> {
-        if let Some(&known) = self.material_of.get(&(color.clone(), name.clone())) {
-            return Ok(known);
-        }
-        let digits = color.trim().strip_prefix('#').filter(|d| d.bytes().all(|b| b.is_ascii_hexdigit()));
-        let rgba = match digits.map(|d| (d.len(), u32::from_str_radix(d, 16))) {
-            Some((6, Ok(rgb))) => rgb << 8 | 0xFF,
-            Some((8, Ok(rgba))) => rgba,
-            _ => return err(format!("the 3MF has the unreadable colour '{color}'")),
-        };
-        let [r, g, b, a] = rgba.to_be_bytes().map(|c| c as f32 / 255.0);
-        let [r, g, b] = [r, g, b].map(srgb_to_linear);
-        let number = self.materials.len() as u32;
-        self.materials.push(Material { name: name.clone(), color: [r, g, b, a], metallic: 0.0, roughness: 0.6 });
-        self.material_of.insert((color, name), number);
-        Ok(number)
+    /// The number of the material with this name and linear colour.
+    fn material(&mut self, name: String, color: [f32; 4]) -> u32 {
+        *self.material_of.entry((name, color.map(f32::to_bits))).or_insert_with_key(|(name, _)| {
+            self.materials.push(Material { name: name.clone(), color, metallic: 0.0, roughness: 0.6 });
+            self.materials.len() as u32 - 1
+        })
     }
+
+    /// Some of each. Nothing if there is nothing to mix.
+    fn mix(&self, materials: &[u32], shares: &[f32]) -> Option<[f32; 4]> {
+        let shares = || materials.iter().zip(shares).map(|(&m, share)| (m, share.max(0.0)));
+        let whole: f32 = shares().map(|(_, share)| share).sum();
+        (whole > 0.0 && whole.is_finite()).then(|| {
+            shares().fold([0.0; 4], |sum, (m, share)| {
+                let color = self.materials[m as usize].color;
+                std::array::from_fn(|i| sum[i] + color[i] * share / whole)
+            })
+        })
+    }
+
+    /// Each layer over the ones before it, or multiplied with them. Those without a known colour, such as textures,
+    /// are left out.
+    fn stack(&mut self, layers: impl Iterator<Item = (u32, bool)>) -> u32 {
+        let mut layers = layers.filter(|(material, _)| *material != 0);
+        let Some((first, _)) = layers.next() else { return 0 };
+        let mut color = self.materials[first as usize].color;
+        let mut changed = false;
+        for (material, multiply) in layers {
+            let top = self.materials[material as usize].color;
+            color = std::array::from_fn(|i| match (multiply, i) {
+                (true, _) => color[i] * top[i],
+                (false, 3) => color[3] + (1.0 - color[3]) * top[3],
+                (false, _) => color[i] * (1.0 - top[3]) + top[i] * top[3],
+            });
+            changed = true;
+        }
+        if changed { self.material(String::new(), color) } else { first }
+    }
+}
+
+/// Linear, from `#E2562C` or, with opacity, `#E2562CFF`.
+fn color_of(text: &str) -> Result<[f32; 4]> {
+    let digits = text.trim().strip_prefix('#').filter(|d| d.bytes().all(|b| b.is_ascii_hexdigit()));
+    let rgba = match digits.map(|d| (d.len(), u32::from_str_radix(d, 16))) {
+        Some((6, Ok(rgb))) => rgb << 8 | 0xFF,
+        Some((8, Ok(rgba))) => rgba,
+        _ => return err(format!("the 3MF has the unreadable colour '{text}'")),
+    };
+    let [r, g, b, a] = rgba.to_be_bytes().map(|c| c as f32 / 255.0);
+    Ok([srgb_to_linear(r), srgb_to_linear(g), srgb_to_linear(b), a])
+}
+
+/// Few enough materials, and which of them replaces each of the originals. Median cut: keep halving the group of
+/// colours that differ most, and then use the average of each group.
+fn reduce(materials: Vec<Material>) -> (Vec<Material>, Vec<u32>) {
+    if materials.len() <= MOST_MATERIALS {
+        let same = (0..materials.len() as u32).collect();
+        return (materials, same);
+    }
+    // Roughly as the eye sees differences.
+    let seen = |i: u32, channel: usize| materials[i as usize].color[channel].max(0.0).sqrt();
+    let spread = |group: &[u32]| {
+        (0..4)
+            .map(|channel| {
+                let ends = group.iter().map(|&i| seen(i, channel));
+                (ends.clone().fold(0.0, f32::max) - ends.fold(f32::INFINITY, f32::min), channel)
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap_or((0.0, 0))
+    };
+    // The first is what has no colour of its own, and stays apart.
+    let all: Vec<u32> = (1..materials.len() as u32).collect();
+    let mut groups = vec![(spread(&all), all)];
+    while groups.len() < MOST_MATERIALS - 1 {
+        let widest = (0..groups.len()).max_by(|&a, &b| groups[a].0.0.total_cmp(&groups[b].0.0)).unwrap_or(0);
+        let ((_, channel), mut group) = groups.swap_remove(widest);
+        group.sort_by(|&a, &b| seen(a, channel).total_cmp(&seen(b, channel)));
+        let rest = group.split_off(group.len() / 2);
+        groups.extend([(spread(&group), group), (spread(&rest), rest)]);
+    }
+
+    let mut palette = vec![0; materials.len()];
+    let mut reduced = vec![materials[0].clone()];
+    for (_, group) in groups.iter().filter(|(_, group)| !group.is_empty()) {
+        let average = |channel| group.iter().map(|&i| materials[i as usize].color[channel]).sum::<f32>() / group.len() as f32;
+        group.iter().for_each(|&i| palette[i as usize] = reduced.len() as u32);
+        let first = &materials[group[0] as usize];
+        let name = if group.len() == 1 { first.name.clone() } else { String::new() };
+        reduced.push(Material { name, color: std::array::from_fn(average), ..first.clone() });
+    }
+    (reduced, palette)
 }
 
 /// Colours that aren't plain ones, such as textures, end up as the default.
@@ -270,6 +383,7 @@ fn triangle(tag: &BytesStart, object: &mut Object, groups: &HashMap<u32, Vec<u32
 /// Puts objects where they belong, with one part for each material.
 struct Scene<'a> {
     package: &'a Package,
+    palette: &'a [u32],
     parts: Vec<Part>,
     part_of: HashMap<u32, usize>,
     measure: Measure,
@@ -303,7 +417,8 @@ impl Scene<'_> {
         const NEW: u32 = u32::MAX;
 
         // By material, so that each needs one pass over the triangles that use it.
-        let material = |i: u32| object.materials.get(i as usize).copied().unwrap_or(object.material);
+        let material =
+            |i: u32| self.palette[object.materials.get(i as usize).copied().unwrap_or(object.material) as usize];
         let mut order: Vec<u32> = (0..object.triangles.len() as u32).collect();
         if !object.materials.is_empty() {
             order.sort_by_key(|&i| material(i));
@@ -426,6 +541,13 @@ fn attribute(tag: &BytesStart, name: &str) -> Result<Option<String>> {
         }
     }
     Ok(None)
+}
+
+/// A list with spaces between.
+fn numbers<T: std::str::FromStr>(tag: &BytesStart, name: &str) -> Result<Vec<T>> {
+    let list = attribute(tag, name)?.unwrap_or_default();
+    let numbers = list.split_ascii_whitespace().map(|n| n.parse().ok()).collect::<Option<_>>();
+    numbers.map_or_else(|| err(format!("the 3MF has unreadable {name}")), Ok)
 }
 
 fn optional(tag: &BytesStart, name: &str) -> Result<Option<u32>> {

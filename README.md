@@ -151,7 +151,8 @@ The library keeps no global state and touches no files or network.
 - [x] A command, a WASI module and a browser demo
 - [ ] Packages on crates.io and npm
 - [ ] OBJ as a stream
-- [ ] Textures
+- [ ] Textures, and colours that change within a triangle
+- [ ] Beam lattices in 3MF
 - [ ] Filament colours of Bambu Studio and OrcaSlicer projects, which they keep outside the 3MF standard
 - [ ] Concave OBJ polygons with more than three corners, which can come out wrong today
 

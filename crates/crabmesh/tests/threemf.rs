@@ -233,6 +233,77 @@ fn colours_come_from_the_triangle_or_else_the_object() {
     fails(&model("", bad, ""), "unreadable colour 'red'");
 }
 
+/// The colours of the first `count` triangles, in groups by colour, as 0 to 255 in sRGB.
+fn colours(resources: &str, extra: impl Fn(usize) -> String) -> Vec<([u8; 4], usize)> {
+    let object = format!("{resources}<object id=\"99\">{}</object>", mesh([1.0; 3], extra));
+    let m = read(&model("", &object, "<item objectid=\"99\"/>")).unwrap();
+    let srgb = |c: f32| if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+    let byte = |c: f32| (c * 255.0).round() as u8;
+    let mut out: Vec<_> = (m.parts.iter())
+        .map(|p| (m.materials[p.material].color, p.indices.len() / 3))
+        .map(|([r, g, b, a], n)| ([byte(srgb(r)), byte(srgb(g)), byte(srgb(b)), byte(a)], n))
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn mixed_and_layered_colours() {
+    let resources = "<basematerials id=\"1\"><base name=\"Black\" displaycolor=\"#000000\"/>\
+        <base name=\"Red\" displaycolor=\"#FF0000\"/></basematerials>\
+        <m:compositematerials id=\"2\" matid=\"1\" matindices=\"0 1\">\
+        <m:composite values=\"0 1\"/><m:composite values=\"0.5 0.5\"/><m:composite values=\"0 0\"/></m:compositematerials>\
+        <m:colorgroup id=\"3\"><m:color color=\"#00FF00\"/><m:color color=\"#0000FF00\"/><m:color color=\"#FFFF00\"/></m:colorgroup>\
+        <m:multiproperties id=\"4\" pids=\"1 77 3\"><m:multi pindices=\"1 5 0\"/><m:multi pindices=\"1 0 1\"/></m:multiproperties>\
+        <m:multiproperties id=\"5\" pids=\"77 1\"><m:multi pindices=\"0 1\"/><m:multi/></m:multiproperties>\
+        <m:multiproperties id=\"6\" pids=\"3 3\" blendmethods=\"multiply\"><m:multi pindices=\"0 2\"/></m:multiproperties>";
+    let one = |pid: usize, index: usize| {
+        let all = colours(resources, |_| format!(" pid=\"{pid}\" p1=\"{index}\""));
+        assert_eq!((all.len(), all[0].1), (1, 12));
+        all[0].0
+    };
+    assert_eq!(one(2, 0), [255, 0, 0, 255]);
+    assert_eq!(one(2, 1), [188, 0, 0, 255], "half the light");
+    assert_eq!(one(2, 2), [255; 4], "nothing mixed is no colour");
+    assert_eq!(one(4, 0), [0, 255, 0, 255], "the top layer covers the others");
+    assert_eq!(one(4, 1), [255, 0, 0, 255], "unless it is transparent");
+    assert_eq!(one(5, 0), [255, 0, 0, 255], "a texture is skipped");
+    assert_eq!(one(5, 1), [0, 0, 0, 255], "without numbers, the first of each");
+    assert_eq!(one(6, 0), [0, 255, 0, 255]);
+
+    let bad = resources.replace("0.5 0.5", "half half");
+    fails(&model("", &bad, ""), "unreadable values");
+}
+
+#[test]
+fn thousands_of_colours_become_a_palette() {
+    let shades: String = (0..5000).map(|i| format!("<m:color color=\"#{:02X}{:02X}00\"/>", i % 250, i / 250 * 12)).collect();
+    let resources = format!("<m:colorgroup id=\"1\">{shades}</m:colorgroup>");
+    let wanted = [0, 4999, 2600, 1234];
+    let got = colours(&resources, |i| match wanted.get(i) {
+        Some(color) => format!(" pid=\"1\" p1=\"{color}\""),
+        None => String::new(),
+    });
+    assert!(got.contains(&([255; 4], 8)), "what has no colour stays without: {got:?}");
+    for i in wanted {
+        let close = |c: &[u8; 4]| c[0].abs_diff((i % 250) as u8) <= 25 && c[1].abs_diff((i / 250 * 12) as u8) <= 25;
+        assert!(got.iter().any(|(c, _)| close(c) && c[2] == 0), "{i}: {got:?}");
+    }
+
+    let object = format!("{resources}<object id=\"9\" pid=\"1\">{}</object>", cuboid([1.0; 3]));
+    assert!(read(&model("", &object, "<item objectid=\"9\"/>")).unwrap().materials.len() <= 256);
+}
+
+#[test]
+fn lattices_are_named_as_the_problem() {
+    let beams = "<object id=\"1\"><mesh><vertices><vertex x=\"0\" y=\"0\" z=\"0\"/><vertex x=\"1\" y=\"0\" z=\"0\"/></vertices>\
+        <b:beamlattice radius=\"1\"><b:beams><b:beam v1=\"0\" v2=\"1\"/></b:beams></b:beamlattice></mesh></object>";
+    fails(&model("xmlns:b=\"b\"", beams, "<item objectid=\"1\"/>"), "beam lattice");
+    // Often with a mesh that only clips the beams, and isn't placed.
+    let clipped = format!("{beams}<object id=\"2\">{}</object>", cuboid([1.0; 3]));
+    fails(&model("xmlns:b=\"b\"", &clipped, "<item objectid=\"1\"/>"), "beam lattice");
+}
+
 /// Bambu Studio and OrcaSlicer keep each object in its own file, with the shapes that change settings as `other`.
 #[test]
 fn projects_with_a_file_for_each_object() {
