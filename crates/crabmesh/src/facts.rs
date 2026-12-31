@@ -1,7 +1,7 @@
 use crate::model::Model;
 
-/// What the file itself holds, measured before anything is simplified. Lengths are in the file's own unit, which
-/// is millimetres for most STL files, though the format doesn't say.
+/// What the file itself holds, measured before anything is simplified. Lengths are in the file's own unit,
+/// which is millimetres for most STL files, though the format doesn't say.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Facts {
     pub triangles: usize,
@@ -12,6 +12,8 @@ pub struct Facts {
     pub volume: Option<f64>,
     /// Every edge has a face on each side, and they agree on which way is out.
     pub watertight: bool,
+    /// Set when the format tells what the lengths are: `mm` for 3MF.
+    pub unit: Option<&'static str>,
 }
 
 impl Facts {
@@ -32,10 +34,12 @@ pub(crate) struct Measure {
     min: [f32; 3],
     max: [f32; 3],
     area: f64,
-    /// Six times the volume, with its sign.
+    /// Six times the volume of the current body, with its sign.
     volume: f64,
+    /// The same for those before it, without signs.
+    bodies: f64,
     /// Volumes are measured from the first point: far from the model, precision would suffer.
-    origin: [f64; 3],
+    origin: Option<[f64; 3]>,
     /// Each edge adds a number for its direction and takes away the one for the opposite direction. A closed
     /// surface walks every edge both ways, so all of it cancels out; anything else leaves a remainder, but for
     /// a chance of about one in 2^64. That saves remembering every edge.
@@ -50,7 +54,8 @@ impl Default for Measure {
             max: [f32::NEG_INFINITY; 3],
             area: 0.0,
             volume: 0.0,
-            origin: [0.0; 3],
+            bodies: 0.0,
+            origin: None,
             unmatched: 0,
         }
     }
@@ -58,9 +63,7 @@ impl Default for Measure {
 
 impl Measure {
     pub fn triangle(&mut self, corners: [[f32; 3]; 3]) {
-        if self.triangles == 0 {
-            self.origin = corners[0].map(f64::from);
-        }
+        let origin = *self.origin.get_or_insert(corners[0].map(f64::from));
         self.triangles += 1;
         for p in &corners {
             for i in 0..3 {
@@ -69,7 +72,7 @@ impl Measure {
             }
         }
 
-        let [a, b, c] = corners.map(|p| std::array::from_fn::<f64, 3, _>(|i| p[i] as f64 - self.origin[i]));
+        let [a, b, c] = corners.map(|p| std::array::from_fn::<f64, 3, _>(|i| p[i] as f64 - origin[i]));
         let sides = [b, c].map(|p| std::array::from_fn::<f64, 3, _>(|i| p[i] - a[i]));
         let normal: [f64; 3] = std::array::from_fn(|i| {
             let (j, k) = ((i + 1) % 3, (i + 2) % 3);
@@ -81,6 +84,16 @@ impl Measure {
         let [a, b, c] = corners.map(hash_point);
         for (from, to) in [(a, b), (b, c), (c, a)] {
             self.unmatched = self.unmatched.wrapping_add(hash_edge(from, to)).wrapping_sub(hash_edge(to, from));
+        }
+    }
+
+    /// Call between objects that stand on their own. Otherwise one that is inside out would be taken away from the
+    /// others.
+    pub fn end_body(&mut self) {
+        // An open one may be closed by the next, so those stay together.
+        if self.unmatched == 0 {
+            self.bodies += self.volume.abs();
+            (self.volume, self.origin) = (0.0, None);
         }
     }
 
@@ -99,8 +112,9 @@ impl Measure {
             size: self.extent(),
             area: self.area,
             // Negative when the whole model is inside out, which encloses just as much.
-            volume: watertight.then_some(self.volume.abs() / 6.0),
+            volume: watertight.then_some((self.bodies + self.volume.abs()) / 6.0),
             watertight,
+            unit: None,
         }
     }
 }

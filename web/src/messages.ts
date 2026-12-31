@@ -7,7 +7,7 @@ export interface Look {
 
 /** What the page asks of the worker. */
 export type Request =
-  | { type: 'open'; job: number; name: string; file: Blob; mtl?: Blob; zUp: boolean; simplify: boolean }
+  | { type: 'open'; job: number; name: string; file: Blob; mtl?: Blob; zUp?: boolean; simplify: boolean }
   | { type: 'look'; look: Look }
   | { type: 'draw'; width: number; height: number; orbit: string; samples: number }
   | { type: 'glb' }
@@ -16,6 +16,8 @@ export type Request =
 export interface Converted {
   name: string;
   size: number[];
+  /** Only when the file tells. */
+  unit?: string;
   area: number;
   /** Only a watertight model has one. */
   volume?: number;

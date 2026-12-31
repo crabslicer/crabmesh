@@ -94,12 +94,45 @@ fn tells_facts_for_people_and_programs() {
         String::from_utf8(out.stdout).unwrap()
     };
     assert!(text(&["info", &stl]).contains("Watertight  no"));
-    let json = r#"{"triangles":1,"size":[1,1,0],"area":0.5,"volume":null,"watertight":false}"#;
+    let json = r#"{"triangles":1,"size":[1,1,0],"area":0.5,"volume":null,"watertight":false,"unit":null}"#;
     assert_eq!(text(&["info", &stl, "--json"]).trim(), json);
     assert_eq!(text(&["info", "-", "--json", "--format", "stl"]).trim(), json);
     assert!(text(&["info", &stl, "--json", "--up", "z"]).contains("[1,0,1]"));
     assert_fails(&["info"], 2, "expected a command");
     assert_fails(&["info", &stl, "extra"], 2, "expected a command");
+}
+
+/// A plate of 4 x 3 x 0 that lies flat, in a stored ZIP without checks beyond the sum.
+fn flat_3mf() -> Vec<u8> {
+    let model = r#"<model unit="centimeter"><resources><object id="1"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="4" y="0" z="0"/><vertex x="0" y="3" z="0"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object></resources><build><item objectid="1"/></build></model>"#;
+    let sum = !model.bytes().fold(!0u32, |crc, b| {
+        (0..8).fold(crc ^ b as u32, |c, _| if c & 1 == 1 { c >> 1 ^ 0xEDB8_8320 } else { c >> 1 })
+    });
+    let name = "3D/3dmodel.model";
+    let mut common = vec![20, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    common.extend([sum, model.len() as u32, model.len() as u32, name.len() as u32].map(u32::to_le_bytes).as_flattened());
+    let mut out = [b"PK\x03\x04", &common[..], name.as_bytes(), model.as_bytes()].concat();
+    let start = out.len() as u32;
+    out.extend([b"PK\x01\x02\x14\0", &common[..], &[0; 14], name.as_bytes()].concat());
+    let size = out.len() as u32 - start;
+    out.extend([b"PK\x05\x06\0\0\0\0\x01\0\x01\0", &size.to_le_bytes()[..], &start.to_le_bytes(), &[0; 2]].concat());
+    out
+}
+
+#[test]
+fn reads_3mf_with_its_unit_and_its_own_way_up() {
+    let f = Folder::new("3mf");
+    let path = f.path("plate.3mf");
+    std::fs::write(&path, flat_3mf()).unwrap();
+    let info = |args: &[&str]| String::from_utf8(crabmesh(args, "").stdout).unwrap();
+    assert!(info(&["info", &path]).contains("Size        40.00 x 0.00 x 30.00 mm\nArea        600.00 mm²"));
+    assert!(info(&["info", &path, "--json"]).contains(r#""size":[40,0,30]"#));
+    assert!(info(&["info", &path, "--json"]).contains(r#""unit":"mm""#));
+    assert!(info(&["info", &path, "--json", "--up", "y"]).contains(r#""size":[40,30,0]"#));
+
+    let glb = f.path("plate.glb");
+    assert!(crabmesh(&["convert", &path, &glb], "").status.success());
+    assert!(info(&["info", &glb]).contains("Size        40.00 x 0.00 x 30.00\n"), "{}", info(&["info", &glb]));
 }
 
 #[test]

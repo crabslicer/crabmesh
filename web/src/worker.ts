@@ -24,7 +24,7 @@ async function read({ name, file, mtl, zUp, simplify }: Request & { type: 'open'
     throw error;
   }
 
-  return reader.finish(zUp);
+  return reader.finish(zUp ?? false);
 }
 
 async function open(request: Request & { type: 'open' }): Promise<void> {
@@ -42,6 +42,7 @@ async function open(request: Request & { type: 'open' }): Promise<void> {
     result: {
       name: request.name,
       size: [...model.size],
+      unit: model.unit,
       area: model.area,
       volume: model.volume,
       watertight: model.watertight,

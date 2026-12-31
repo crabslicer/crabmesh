@@ -4,18 +4,19 @@ use std::process::ExitCode;
 use crabmesh::{Format, Model, Facts, RenderOptions, Renderer, Simplify, Turntable, glb, parse, render_png, stl};
 
 const HELP: &str = "\
-Convert STL/OBJ to GLB and render thumbnails.
+Convert STL/OBJ/3MF to GLB and render thumbnails.
 
-  crabmesh convert <in.stl|in.obj> <out.glb> [options]
-  crabmesh thumbnail <in.stl|in.obj|in.glb> <out.png> [options]
-  crabmesh turntable <in.stl|in.obj|in.glb> <out.png> [options]
-  crabmesh info <in.stl|in.obj|in.glb> [--json]
+  crabmesh convert <in.stl|in.obj|in.3mf> <out.glb> [options]
+  crabmesh thumbnail <in.stl|in.obj|in.3mf|in.glb> <out.png> [options]
+  crabmesh turntable <in.stl|in.obj|in.3mf|in.glb> <out.png> [options]
+  crabmesh info <in.stl|in.obj|in.3mf|in.glb> [--json]
 
 Use - for stdin or stdout; stdin also needs --format.
 
-  --format stl|obj|glb   input format, when the name doesn't say
+  --format stl|obj|3mf|glb   input format, when the name doesn't say
   --mtl <file>           materials for an OBJ
-  --up y|z               which axis points up in the input (default y: leave it as it is)
+  --up y|z               which axis points up in the input (default z for 3MF, otherwise y: leave it
+                         as it is)
   --thumbnail <out.png>  convert: also render a picture
   --simplify auto|none|<ratio>   convert: how many triangles to keep (default auto)
   --plain                convert: no meshopt compression, for readers that lack it
@@ -63,7 +64,7 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
     let bad = |m: String| Failure::Input(m);
     let mut files = Vec::new();
     let (mut format, mut mtl, mut picture) = (None, None, None);
-    let (mut z_up, mut simplify, mut compress) = (false, Simplify::Auto, true);
+    let (mut z_up, mut simplify, mut compress) = (None, Simplify::Auto, true);
     let mut render = RenderOptions::default();
     let (mut views, mut turn, mut as_json) = (None, Turntable::default(), false);
 
@@ -86,8 +87,8 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
             "--orbit" => render = render.with_orbit(&value()?)?,
             "--up" => {
                 z_up = match value()?.as_str() {
-                    "y" => false,
-                    "z" => true,
+                    "y" => Some(false),
+                    "z" => Some(true),
                     other => return Err(bad(format!("--up must be y or z, not '{other}'"))),
                 }
             }
@@ -117,8 +118,13 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
         _ => return Err(bad("expected a command, an input and an output; see --help".into())),
     };
 
-    let load = || -> Result<Model, Failure> {
+    // Only known once the command is, or a wrong command would complain about the file's name.
+    let kind = || -> Result<(Format, bool), Failure> {
         let format = format.map_or_else(|| Format::from_name(input), Ok)?;
+        Ok((format, z_up.unwrap_or(format.is_z_up())))
+    };
+    let load = || -> Result<Model, Failure> {
+        let (format, z_up) = kind()?;
         let mut model = if format == Format::Stl {
             read_stl(input, if command == "convert" { simplify } else { Simplify::None })?
         } else {
@@ -152,7 +158,7 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
         }
         "turntable" => write(output, &Renderer::new(&load()?).turntable_png(&render, turn)?)?,
         "info" => {
-            let format = format.map_or_else(|| Format::from_name(input), Ok)?;
+            let (format, z_up) = kind()?;
             let mut facts = if format == Format::Stl {
                 feed_stl(input, stl::Reader::facts_only())?.finish_facts()?
             } else {
@@ -173,17 +179,20 @@ fn number<T: std::str::FromStr>(option: &str, text: &str) -> Result<T, Failure> 
 }
 
 fn describe(facts: &Facts, as_json: bool) -> String {
-    let Facts { triangles, size: [x, y, z], area, volume, watertight } = *facts;
+    let Facts { triangles, size: [x, y, z], area, volume, watertight, unit } = *facts;
     if as_json {
         let volume = volume.map_or("null".into(), |v| v.to_string());
+        let unit = unit.map_or("null".into(), |u| format!("\"{u}\""));
         return format!(
-            "{{\"triangles\":{triangles},\"size\":[{x},{y},{z}],\"area\":{area},\"volume\":{volume},\"watertight\":{watertight}}}\n"
+            "{{\"triangles\":{triangles},\"size\":[{x},{y},{z}],\"area\":{area},\"volume\":{volume},\"watertight\":{watertight},\"unit\":{unit}}}\n"
         );
     }
-    let volume = volume.map_or("unknown, since it is not watertight".into(), |v| format!("{v:.2}"));
+    let power = |p: &str| unit.map_or(String::new(), |u| format!(" {u}{p}"));
+    let (length, square) = (power(""), power("²"));
+    let volume = volume.map_or("unknown, since it is not watertight".into(), |v| format!("{v:.2}{}", power("³")));
     let watertight = if watertight { "yes" } else { "no" };
     format!(
-        "Triangles   {triangles}\nSize        {x:.2} x {y:.2} x {z:.2}\nArea        {area:.2}\nVolume      {volume}\nWatertight  {watertight}\n"
+        "Triangles   {triangles}\nSize        {x:.2} x {y:.2} x {z:.2}{length}\nArea        {area:.2}{square}\nVolume      {volume}\nWatertight  {watertight}\n"
     )
 }
 

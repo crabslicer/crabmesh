@@ -1,0 +1,440 @@
+//! 3MF: a ZIP with XML inside, as 3D printing programs write it.
+//!
+//! Reads every object that the file places on the build plate, with its colours. Lengths become millimetres.
+//! Textures, blended colours, beam lattices and slices are ignored.
+
+use std::collections::HashMap;
+
+use quick_xml::events::{BytesStart, Event};
+
+use crate::{
+    Facts, Material, Model, Part, Result, err,
+    facts::Measure,
+    model::{srgb_to_linear, usable},
+    zip::Archive,
+};
+
+/// One object can be placed many times, and those can be placed again: a tiny file can ask for billions.
+const MOST_TRIANGLES: usize = 20_000_000;
+const DEEPEST: usize = 32;
+
+/// Rows of a 4×3 matrix, for points written as rows.
+type Transform = [[f64; 3]; 4];
+
+const STAY: Transform = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0; 3]];
+
+pub fn parse(bytes: &[u8]) -> Result<Model> {
+    let archive = Archive::new(bytes)?;
+    let root = root_path(&archive)?;
+    let mut package = Package { materials: vec![Material::default()], ..Package::default() };
+    package.read(&archive, &root)?;
+    // Large projects keep each object in a file of its own, and those may refer to others.
+    while let Some(path) = package.wanted.pop() {
+        if !package.files.contains_key(&path) {
+            package.read(&archive, &path)?;
+        }
+    }
+
+    let mut scene = Scene {
+        package: &package,
+        parts: Vec::new(),
+        part_of: HashMap::new(),
+        measure: Measure::default(),
+        triangles: 0,
+        visits: 0,
+    };
+    let unit = package.unit;
+    let scale = [[unit, 0.0, 0.0], [0.0, unit, 0.0], [0.0, 0.0, unit], [0.0; 3]];
+    for item in &package.items {
+        scene.place(item, &scale, 0)?;
+    }
+    let facts = Facts { unit: Some("mm"), ..scene.measure.finish() };
+    Ok(Model { parts: scene.parts, materials: package.materials, facts })
+}
+
+/// The package says which of its files is the model.
+fn root_path(archive: &Archive) -> Result<String> {
+    let mut root = None;
+    if archive.contains("_rels/.rels") {
+        read_xml(archive, "_rels/.rels", |event| {
+            if let Tag::Open(tag, _) = event
+                && tag.local_name().as_ref() == "Relationship"
+                && attribute(tag, "Type")?.is_some_and(|t| t.ends_with("/3dmodel"))
+            {
+                root = attribute(tag, "Target")?;
+            }
+            Ok(())
+        })?;
+    }
+    Ok(file_key(root.as_deref().unwrap_or("3D/3dmodel.model")))
+}
+
+/// Something placed somewhere: an item on the build plate, or a component of an object.
+struct Placed {
+    path: String,
+    object: u32,
+    transform: Transform,
+}
+
+#[derive(Default)]
+struct Object {
+    /// Not part of what is printed: slicers store the shapes that change settings like this.
+    helper: bool,
+    positions: Vec<[f32; 3]>,
+    triangles: Vec<[u32; 3]>,
+    /// For each triangle; empty while all have `material`.
+    materials: Vec<u32>,
+    material: u32,
+    components: Vec<Placed>,
+}
+
+#[derive(Default)]
+struct Package {
+    files: HashMap<String, HashMap<u32, Object>>,
+    wanted: Vec<String>,
+    items: Vec<Placed>,
+    /// In millimetres.
+    unit: f64,
+    materials: Vec<Material>,
+    material_of: HashMap<(String, String), u32>,
+}
+
+impl Package {
+    fn read(&mut self, archive: &Archive, path: &str) -> Result<()> {
+        let is_root = self.files.is_empty();
+        let mut objects: HashMap<u32, Object> = HashMap::new();
+        // The colours that triangles pick from, by the number of their group.
+        let mut groups: HashMap<u32, Vec<u32>> = HashMap::new();
+        let mut group = 0;
+        let mut current: Option<(u32, Object)> = None;
+        let mut complete = false;
+
+        read_xml(archive, path, |event| {
+            let (tag, empty) = match event {
+                Tag::Open(tag, empty) => (tag, empty),
+                Tag::Close("object") => {
+                    objects.extend(current.take());
+                    return Ok(());
+                }
+                Tag::Close(name) => {
+                    complete |= name == "model";
+                    return Ok(());
+                }
+            };
+            match tag.local_name().as_ref() {
+                "vertex" => {
+                    if let Some((_, object)) = &mut current {
+                        object.positions.push(vertex(tag)?);
+                    }
+                }
+                "triangle" => {
+                    if let Some((_, object)) = &mut current {
+                        triangle(tag, object, &groups)?;
+                    }
+                }
+                "model" if is_root => {
+                    let unit = attribute(tag, "unit")?;
+                    self.unit = match unit.as_deref().unwrap_or("millimeter") {
+                        "micron" => 0.001,
+                        "millimeter" => 1.0,
+                        "centimeter" => 10.0,
+                        "inch" => 25.4,
+                        "foot" => 304.8,
+                        "meter" => 1000.0,
+                        other => return err(format!("the 3MF has the unknown unit '{other}'")),
+                    };
+                }
+                "basematerials" | "colorgroup" => {
+                    group = required(tag, "id")?;
+                    groups.insert(group, Vec::new());
+                }
+                name @ ("base" | "color") => {
+                    let (key, label) = if name == "base" { ("displaycolor", "name") } else { ("color", "") };
+                    let (color, label) = (attribute(tag, key)?, attribute(tag, label)?);
+                    let material = self.material(color.unwrap_or_default(), label.unwrap_or_default())?;
+                    groups.entry(group).or_default().push(material);
+                }
+                "object" => {
+                    let mut object = Object {
+                        helper: attribute(tag, "type")?.is_some_and(|t| t == "other"),
+                        ..Object::default()
+                    };
+                    if let Some(id) = optional(tag, "pid")? {
+                        object.material = pick(&groups, id, optional(tag, "pindex")?.unwrap_or(0));
+                    }
+                    let id = required(tag, "id")?;
+                    if empty {
+                        objects.insert(id, object);
+                    } else {
+                        current = Some((id, object));
+                    }
+                }
+                name @ ("component" | "item") => {
+                    let other = attribute(tag, "path")?;
+                    let placed = Placed {
+                        path: other.as_deref().map_or_else(|| path.to_owned(), file_key),
+                        object: required(tag, "objectid")?,
+                        transform: transform(attribute(tag, "transform")?.as_deref())?,
+                    };
+                    if other.is_some() {
+                        self.wanted.push(placed.path.clone());
+                    }
+                    if name == "item" {
+                        self.items.extend(is_root.then_some(placed));
+                    } else if let Some((_, object)) = &mut current {
+                        object.components.push(placed);
+                    }
+                }
+                _ => {}
+            }
+            Ok(())
+        })?;
+        if !complete {
+            return err("the 3MF is incomplete");
+        }
+        self.files.insert(path.to_owned(), objects);
+        Ok(())
+    }
+
+    /// The number of the material with this colour, such as `#E2562C` or, with opacity, `#E2562CFF`.
+    fn material(&mut self, color: String, name: String) -> Result<u32> {
+        if let Some(&known) = self.material_of.get(&(color.clone(), name.clone())) {
+            return Ok(known);
+        }
+        let digits = color.trim().strip_prefix('#').filter(|d| d.bytes().all(|b| b.is_ascii_hexdigit()));
+        let rgba = match digits.map(|d| (d.len(), u32::from_str_radix(d, 16))) {
+            Some((6, Ok(rgb))) => rgb << 8 | 0xFF,
+            Some((8, Ok(rgba))) => rgba,
+            _ => return err(format!("the 3MF has the unreadable colour '{color}'")),
+        };
+        let [r, g, b, a] = rgba.to_be_bytes().map(|c| c as f32 / 255.0);
+        let [r, g, b] = [r, g, b].map(srgb_to_linear);
+        let number = self.materials.len() as u32;
+        self.materials.push(Material { name: name.clone(), color: [r, g, b, a], metallic: 0.0, roughness: 0.6 });
+        self.material_of.insert((color, name), number);
+        Ok(number)
+    }
+}
+
+/// Colours that aren't plain ones, such as textures, end up as the default.
+fn pick(groups: &HashMap<u32, Vec<u32>>, group: u32, index: u32) -> u32 {
+    groups.get(&group).and_then(|g| g.get(index as usize)).copied().unwrap_or(0)
+}
+
+fn vertex(tag: &BytesStart) -> Result<[f32; 3]> {
+    let mut point = [f32::NAN; 3];
+    for (key, value) in attributes(tag) {
+        let key = key?;
+        if let Some(axis) = ["x", "y", "z"].iter().position(|a| *a == key) {
+            match value.trim().parse() {
+                Ok(v) => point[axis] = v,
+                Err(_) => return err("the 3MF has an unreadable vertex"),
+            }
+        }
+    }
+    if point.iter().any(|c| c.is_nan()) { err("the 3MF has an unreadable vertex") } else { Ok(point) }
+}
+
+fn triangle(tag: &BytesStart, object: &mut Object, groups: &HashMap<u32, Vec<u32>>) -> Result<()> {
+    let mut corners = [u32::MAX; 3];
+    let (mut group, mut index) = (None, None);
+    for (key, value) in attributes(tag) {
+        let slot = match key? {
+            "v1" => &mut corners[0],
+            "v2" => &mut corners[1],
+            "v3" => &mut corners[2],
+            "pid" => group.insert(0),
+            "p1" => index.insert(0),
+            _ => continue,
+        };
+        let Ok(number) = value.trim().parse() else { return err("the 3MF has an unreadable triangle") };
+        *slot = number;
+    }
+    if corners.iter().any(|&c| c as usize >= object.positions.len()) {
+        return err("the 3MF has a triangle that refers to a missing vertex");
+    }
+    let material = match (group, index) {
+        (Some(group), Some(index)) => pick(groups, group, index),
+        _ => object.material,
+    };
+    if material != object.material && object.materials.is_empty() {
+        object.materials = vec![object.material; object.triangles.len()];
+    }
+    if material != object.material || !object.materials.is_empty() {
+        object.materials.push(material);
+    }
+    object.triangles.push(corners);
+    Ok(())
+}
+
+/// Puts objects where they belong, with one part for each material.
+struct Scene<'a> {
+    package: &'a Package,
+    parts: Vec<Part>,
+    part_of: HashMap<u32, usize>,
+    measure: Measure,
+    /// Triangles placed so far, or as much work in vertices.
+    triangles: usize,
+    visits: usize,
+}
+
+impl Scene<'_> {
+    fn place(&mut self, placed: &Placed, outer: &Transform, depth: usize) -> Result<()> {
+        let Some(object) = self.package.files.get(&placed.path).and_then(|f| f.get(&placed.object)) else {
+            return err(format!("the 3MF places object {}, which isn't there", placed.object));
+        };
+        self.visits += 1;
+        self.triangles += object.triangles.len().max(object.positions.len() / 3);
+        if depth > DEEPEST {
+            return err("the 3MF nests objects too deeply");
+        }
+        if self.triangles > MOST_TRIANGLES || self.visits > 1_000_000 {
+            return err("the 3MF places too many objects");
+        }
+        if object.helper {
+            return Ok(());
+        }
+        let transform = combine(&placed.transform, outer);
+        self.add(object, &transform);
+        object.components.iter().try_for_each(|c| self.place(c, &transform, depth + 1))
+    }
+
+    fn add(&mut self, object: &Object, transform: &Transform) {
+        const NEW: u32 = u32::MAX;
+
+        // By material, so that each needs one pass over the triangles that use it.
+        let material = |i: u32| object.materials.get(i as usize).copied().unwrap_or(object.material);
+        let mut order: Vec<u32> = (0..object.triangles.len() as u32).collect();
+        if !object.materials.is_empty() {
+            order.sort_by_key(|&i| material(i));
+        }
+        let [x, y, z, _] = transform;
+        let mirrored = dot(x, &cross(y, z)) < 0.0;
+        let mut moved = vec![NEW; object.positions.len()];
+        for run in order.chunk_by(|&a, &b| material(a) == material(b)) {
+            let material = material(run[0]);
+            let part = *self.part_of.entry(material).or_insert_with(|| {
+                self.parts.push(Part { material: material as usize, ..Part::default() });
+                self.parts.len() - 1
+            });
+            let part = &mut self.parts[part];
+            for &i in run {
+                let mut corners = object.triangles[i as usize];
+                if mirrored {
+                    corners.swap(1, 2);
+                }
+                let points = corners.map(|c| apply(transform, object.positions[c as usize]));
+                if !points.iter().all(usable) {
+                    continue;
+                }
+                self.measure.triangle(points);
+                for (corner, point) in corners.into_iter().zip(points) {
+                    let index = &mut moved[corner as usize];
+                    if *index == NEW {
+                        *index = part.positions.len() as u32;
+                        part.positions.push(point);
+                    }
+                    part.indices.push(*index);
+                }
+            }
+            if run.len() < order.len() {
+                for corner in run.iter().flat_map(|&i| object.triangles[i as usize]) {
+                    moved[corner as usize] = NEW;
+                }
+            }
+        }
+        self.measure.end_body();
+    }
+}
+
+fn apply(t: &Transform, p: [f32; 3]) -> [f32; 3] {
+    let p = p.map(f64::from);
+    std::array::from_fn(|i| (p[0] * t[0][i] + p[1] * t[1][i] + p[2] * t[2][i] + t[3][i]) as f32)
+}
+
+/// First `inner`, then `outer`.
+fn combine(inner: &Transform, outer: &Transform) -> Transform {
+    std::array::from_fn(|row| {
+        std::array::from_fn(|i| {
+            let sum: f64 = (0..3).map(|k| inner[row][k] * outer[k][i]).sum();
+            sum + if row == 3 { outer[3][i] } else { 0.0 }
+        })
+    })
+}
+
+fn dot(a: &[f64; 3], b: &[f64; 3]) -> f64 {
+    a.iter().zip(b).map(|(a, b)| a * b).sum()
+}
+
+fn cross(a: &[f64; 3], b: &[f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|i| a[(i + 1) % 3] * b[(i + 2) % 3] - a[(i + 2) % 3] * b[(i + 1) % 3])
+}
+
+fn transform(text: Option<&str>) -> Result<Transform> {
+    let Some(text) = text else { return Ok(STAY) };
+    let numbers: Vec<f64> = text.split_ascii_whitespace().filter_map(|n| n.parse().ok()).collect();
+    match numbers.as_chunks::<3>() {
+        (rows, []) if rows.len() == 4 && numbers.iter().all(|n| n.is_finite()) => Ok([rows[0], rows[1], rows[2], rows[3]]),
+        _ => err("the 3MF has an unreadable transform"),
+    }
+}
+
+fn file_key(path: &str) -> String {
+    path.trim_start_matches('/').to_lowercase()
+}
+
+enum Tag<'a, 'b> {
+    /// And whether it closes itself, in which case no `Close` follows.
+    Open(&'a BytesStart<'b>, bool),
+    Close(&'a str),
+}
+
+fn read_xml(archive: &Archive, path: &str, mut each: impl FnMut(Tag) -> Result<()>) -> Result<()> {
+    let mut reader = quick_xml::Reader::from_reader(archive.read(path)?);
+    let mut buffer = Vec::new();
+    loop {
+        buffer.clear();
+        match reader.read_event_into(&mut buffer) {
+            Ok(Event::Start(tag)) => each(Tag::Open(&tag, false))?,
+            Ok(Event::Empty(tag)) => each(Tag::Open(&tag, true))?,
+            Ok(Event::End(tag)) => each(Tag::Close(tag.local_name().as_ref()))?,
+            Ok(Event::Eof) => return Ok(()),
+            Ok(_) => {}
+            Err(e) => return err(format!("could not read the 3MF: {e}")),
+        }
+    }
+}
+
+/// Names without their namespace, and raw values. A name that can't be read is an error.
+fn attributes<'a>(tag: &'a BytesStart) -> impl Iterator<Item = (Result<&'a str>, std::borrow::Cow<'a, str>)> {
+    // Looking for duplicates takes time, for every one of millions of tags.
+    let mut attributes = tag.attributes();
+    attributes.with_checks(false);
+    attributes.map(|a| match a {
+        Ok(a) => (Ok(a.key.local_name().into_inner()), a.value),
+        Err(e) => (err(format!("could not read the 3MF: {e}")), "".into()),
+    })
+}
+
+fn attribute(tag: &BytesStart, name: &str) -> Result<Option<String>> {
+    for (key, value) in attributes(tag) {
+        if key? == name {
+            return match quick_xml::escape::unescape(&value) {
+                Ok(value) => Ok(Some(value.into_owned())),
+                Err(e) => err(format!("could not read the 3MF: {e}")),
+            };
+        }
+    }
+    Ok(None)
+}
+
+fn optional(tag: &BytesStart, name: &str) -> Result<Option<u32>> {
+    match attribute(tag, name)?.map(|v| v.trim().parse()) {
+        Some(Err(_)) => err(format!("the 3MF has an unreadable {name}")),
+        value => Ok(value.and_then(|v| v.ok())),
+    }
+}
+
+fn required(tag: &BytesStart, name: &str) -> Result<u32> {
+    optional(tag, name)?.map_or_else(|| err(format!("the 3MF has something without its {name}")), Ok)
+}

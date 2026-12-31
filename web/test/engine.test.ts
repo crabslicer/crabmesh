@@ -10,6 +10,34 @@ const textOf = (bytes: Uint8Array, from: number, to: number) => new TextDecoder(
 const OBJ = new TextEncoder().encode('v 0 0 0\nv 1 0 0\nv 0 2 0\nusemtl red\nf 1 2 3\n');
 const MTL = new TextEncoder().encode('newmtl red\nKd 1 0 0\n');
 
+/** A ZIP with one uncompressed file. */
+function storedZip(name: string, content: Uint8Array): Uint8Array {
+  const parts: number[] = [];
+  const u16 = (...values: number[]) => values.forEach((v) => parts.push(v & 255, (v >> 8) & 255));
+  const u32 = (...values: number[]) => values.forEach((v) => u16(v & 0xffff, v >>> 16));
+  const common = () => {
+    u16(20, 0, 0, 0, 0);
+    u32(Bun.hash.crc32(content), content.length, content.length, name.length);
+  };
+  const text = [...new TextEncoder().encode(name)];
+
+  u32(0x04034b50);
+  common();
+  parts.push(...text, ...content);
+  const start = parts.length;
+  u32(0x02014b50);
+  u16(20);
+  common();
+  parts.push(...new Array(14).fill(0), ...text);
+  const size = parts.length - start;
+  u32(0x06054b50, 0);
+  u16(1, 1);
+  u32(size, start);
+  u16(0);
+
+  return new Uint8Array(parts);
+}
+
 beforeAll(async () => {
   await init({ module_or_path: await Bun.file(new URL('../engine/crabmesh_web_bg.wasm', import.meta.url)).arrayBuffer() });
 });
@@ -128,6 +156,23 @@ describe('Model', () => {
     model.free();
   });
 
+  test('reads 3MF, which knows its unit and which way is up', async () => {
+    const model = `<model unit="centimeter"><resources><object id="1"><mesh><vertices><vertex x="0" y="0" z="0"/>
+      <vertex x="4" y="0" z="0"/><vertex x="0" y="3" z="0"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/>
+      </triangles></mesh></object></resources><build><item objectid="1"/></build></model>`;
+    const bytes = storedZip('3D/3dmodel.model', new TextEncoder().encode(model));
+
+    const plate = new Model(bytes, 'plate.3mf', undefined, undefined, true);
+    expect([[...plate.size], plate.unit, plate.area]).toEqual([[40, 0, 30], 'mm', 600]);
+    plate.free();
+
+    const unturned = new Model(bytes, 'plate.3mf', undefined, false, true);
+    expect([...unturned.size]).toEqual([40, 30, 0]);
+    unturned.free();
+
+    expect(() => new Model(bytes.slice(0, 90), 'plate.3mf', undefined, undefined, true)).toThrow('not a 3MF file');
+  });
+
   test('refuses other formats', () => {
     expect(() => new Model(OBJ, 'part.step', undefined, false, true)).toThrow("unsupported format 'step'");
   });
@@ -138,6 +183,17 @@ describe('sample models', () => {
     const bytes = await bytesOf(sample.make());
     const view = new DataView(bytes.buffer);
     const count = view.getUint32(80, true);
+
+    // Six times the volume, which is only positive when the faces point outwards.
+    let volume = 0;
+    for (let t = 0; t < count; t++) {
+      const [ax, ay, az, bx, by, bz, cx, cy, cz] = Array.from({ length: 9 }, (_, i) =>
+        view.getFloat32(96 + t * 50 + i * 4, true),
+      );
+      volume += ax * (by * cz - bz * cy) + ay * (bz * cx - bx * cz) + az * (bx * cy - by * cx);
+    }
+    expect(volume).toBeGreaterThan(0);
+
     expect(bytes.length).toBe(84 + count * 50);
 
     // Each edge must be walked once in each direction, which also means all faces point the same way.

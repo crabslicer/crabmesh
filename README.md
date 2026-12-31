@@ -3,7 +3,7 @@
     <img src="docs/logo.svg" alt="" width="180">
   </a>
   <h1>CrabMesh</h1>
-  <p><strong>Turns STL and OBJ into small GLB files, and takes their picture. In the browser, on servers and on the command line.</strong></p>
+  <p><strong>Turns STL, OBJ and 3MF into small GLB files, and takes their picture. In the browser, on servers and on the command line.</strong></p>
 
   <p>
     <a href="https://github.com/srs/crabmesh/actions/workflows/demo.yml"><img src="https://img.shields.io/github/actions/workflow/status/srs/crabmesh/demo.yml?branch=main&label=tests" alt="Tests"></a>
@@ -30,8 +30,8 @@ browser, no graphics card and no C++ code, so it runs wherever Rust or WebAssemb
 ## Why CrabMesh?
 
 - **No heavy sandbox:** a thumbnail comes from a small software renderer, not from Chrome in a container. The command is
-  one file of under 1 MB.
-- **Convert in a web page:** the same code is about 180 kB of WebAssembly, compressed, and the model never leaves the
+  one file of about 1 MB.
+- **Convert in a web page:** the same code is about 260 kB of WebAssembly, compressed, and the model never leaves the
   computer.
 - **Little memory:** large STL files are simplified while they are read, so they never have to fit in memory.
 - **Small files:** triangles are reduced, positions quantized and everything packed with meshopt, which three.js and
@@ -40,7 +40,7 @@ browser, no graphics card and no C++ code, so it runs wherever Rust or WebAssemb
 
 ## Quickstart
 
-[Open the demo](https://srs.github.io/crabmesh/) and drop in an STL or OBJ file.
+[Open the demo](https://srs.github.io/crabmesh/) and drop in an STL, OBJ or 3MF file.
 
 On the command line:
 
@@ -62,8 +62,8 @@ crabmesh thumbnail part.stl sheet.png --views iso,front,right,top
 crabmesh turntable part.stl turn.png --frames 48 --seconds 4
 ```
 
-`info` measures a file without converting it, and `--json` gives the same to other programs. Lengths are in the file's
-own unit, since STL and OBJ don't say which one that is:
+`info` measures a file without converting it, and `--json` gives the same to other programs. Lengths from 3MF are in
+millimetres. STL and OBJ don't say which unit they use, so theirs are left as they are:
 
 ```console
 $ crabmesh info gear.stl
@@ -73,6 +73,9 @@ Area        13720.54
 Volume      52838.96
 Watertight  yes
 ```
+
+From a 3MF you get everything on the build plate, in place and in colour. Z points up in 3MF, so it is turned the way
+glTF wants it; for other files, say `--up z` if that is what they use.
 
 `crabmesh --help` lists the rest.
 
@@ -129,7 +132,7 @@ every triangle is kept, and needs its memory.
 
 | | |
 |---|---|
-| **[`crabmesh`](crates/crabmesh)** | The library: reads STL, OBJ and GLB, simplifies, writes GLB, draws PNG. |
+| **[`crabmesh`](crates/crabmesh)** | The library: reads STL, OBJ, 3MF and GLB, simplifies, writes GLB, draws PNG. |
 | **[`crabmesh-cli`](crates/cli)** | The `crabmesh` command. Also builds for WASI. |
 | **[`crabmesh-web`](crates/web)** and **[`web/`](web)** | The library for JavaScript, and the browser demo. |
 
@@ -139,6 +142,7 @@ The library keeps no global state and touches no files or network.
 
 - [x] Read STL, binary and text, as a stream
 - [x] Read OBJ, with normals and MTL colours
+- [x] Read 3MF, with units, colours, placed copies and projects of several files
 - [x] Simplify, and write GLB with or without meshopt compression
 - [x] Thumbnails with a soft shadow, framed as model-viewer does
 - [x] Edges, mesh lines, colours and smooth shading
@@ -148,6 +152,7 @@ The library keeps no global state and touches no files or network.
 - [ ] Packages on crates.io and npm
 - [ ] OBJ as a stream
 - [ ] Textures
+- [ ] Filament colours of Bambu Studio and OrcaSlicer projects, which they keep outside the 3MF standard
 - [ ] Concave OBJ polygons with more than three corners, which can come out wrong today
 
 STEP files need a CAD kernel, and are not planned.

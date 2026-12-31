@@ -23,11 +23,19 @@ fn js(e: crabmesh::Error) -> JsError {
 
 #[wasm_bindgen(js_class = Model)]
 impl JsModel {
-    /// `name` is a file name or extension. The model is simplified unless `simplify` is false.
+    /// `name` is a file name or extension. Without `z_up`, the format decides: Z is up in 3MF, and Y in others. The
+    /// model is simplified unless `simplify` is false.
     #[wasm_bindgen(constructor)]
-    pub fn new(bytes: &[u8], name: &str, mtl: Option<Vec<u8>>, z_up: bool, simplify: bool) -> Result<JsModel, JsError> {
-        let mut model = parse(bytes, Format::from_name(name).map_err(js)?, mtl.as_deref()).map_err(js)?;
-        if z_up {
+    pub fn new(
+        bytes: &[u8],
+        name: &str,
+        mtl: Option<Vec<u8>>,
+        z_up: Option<bool>,
+        simplify: bool,
+    ) -> Result<JsModel, JsError> {
+        let format = Format::from_name(name).map_err(js)?;
+        let mut model = parse(bytes, format, mtl.as_deref()).map_err(js)?;
+        if z_up.unwrap_or(format.is_z_up()) {
             model.z_up_to_y_up();
         }
         model.optimize(level(simplify));
@@ -48,6 +56,12 @@ impl JsModel {
     #[wasm_bindgen(getter)]
     pub fn size(&self) -> Vec<f32> {
         self.renderer.model().facts.size.to_vec()
+    }
+
+    /// What the lengths are, when the format tells: `mm` for 3MF.
+    #[wasm_bindgen(getter)]
+    pub fn unit(&self) -> Option<String> {
+        self.renderer.model().facts.unit.map(Into::into)
     }
 
     /// The surface of the original, before simplifying.

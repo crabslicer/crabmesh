@@ -82,7 +82,7 @@ function knot(): Blob {
     const [ring, following] = [points[r], points[(r + 1) % rings]];
     for (let s = 0; s < sides; s++) {
       const next = (s + 1) % sides;
-      triangles.push([ring[s], following[next], following[s]], [ring[s], ring[next], following[next]]);
+      triangles.push([ring[s], following[s], following[next]], [ring[s], following[next], ring[next]]);
     }
   }
 

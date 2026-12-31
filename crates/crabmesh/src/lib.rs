@@ -1,4 +1,4 @@
-//! Converts STL and OBJ to GLB, and renders PNG thumbnails.
+//! Converts STL, OBJ and 3MF to GLB, and renders PNG thumbnails.
 //!
 //! Everything is plain CPU Rust that touches no files or network, so it builds as native code, for WASI and
 //! for the browser alike.
@@ -28,6 +28,8 @@ pub mod optimize;
 pub mod render;
 pub mod stl;
 mod surface;
+pub mod threemf;
+mod zip;
 
 pub use facts::Facts;
 pub use model::{Material, Model, Part};
@@ -55,6 +57,7 @@ pub(crate) fn err<T>(message: impl Into<String>) -> Result<T> {
 pub enum Format {
     Stl,
     Obj,
+    ThreeMf,
     Glb,
 }
 
@@ -64,9 +67,15 @@ impl Format {
         match name.rsplit('.').next().unwrap_or("").to_ascii_lowercase().as_str() {
             "stl" => Ok(Self::Stl),
             "obj" => Ok(Self::Obj),
+            "3mf" => Ok(Self::ThreeMf),
             "glb" => Ok(Self::Glb),
-            other => err(format!("unsupported format '{other}': expected stl, obj or glb")),
+            other => err(format!("unsupported format '{other}': expected stl, obj, 3mf or glb")),
         }
+    }
+
+    /// Whether Z points up, as far as the format tells. STL and OBJ don't, so for them this is a mere default.
+    pub fn is_z_up(self) -> bool {
+        self == Self::ThreeMf
     }
 }
 
@@ -75,6 +84,7 @@ pub fn parse(bytes: &[u8], format: Format, mtl: Option<&[u8]>) -> Result<Model> 
     let mut model = match format {
         Format::Stl => stl::parse(bytes)?,
         Format::Obj => obj::parse(bytes, mtl)?,
+        Format::ThreeMf => threemf::parse(bytes)?,
         Format::Glb => glb::read(bytes)?,
     };
     model.parts.retain(|p| !p.indices.is_empty());

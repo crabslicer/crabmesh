@@ -45,7 +45,8 @@ function convert(): void {
   if (!source) return;
 
   setState('busy', 'Converting…');
-  send({ type: 'open', job: ++job, ...source, zUp: upSelect.value === 'z', simplify: simplifyInput.checked });
+  const zUp = upSelect.value ? upSelect.value === 'z' : undefined;
+  send({ type: 'open', job: ++job, ...source, zUp, simplify: simplifyInput.checked });
 }
 
 function showLook(): void {
@@ -57,9 +58,9 @@ function showLook(): void {
 }
 
 function openFiles(files: File[]): void {
-  const model = files.find((file) => /\.(stl|obj|glb)$/i.test(file.name));
+  const model = files.find((file) => /\.(stl|obj|3mf|glb)$/i.test(file.name));
   if (!model) {
-    if (files.length) setState('failed', 'Choose an STL, OBJ or GLB file.');
+    if (files.length) setState('failed', 'Choose an STL, OBJ, 3MF or GLB file.');
     return;
   }
 
@@ -110,12 +111,13 @@ function showFacts(result: Converted): void {
     count < 1e6 ? `${number.format(Math.ceil(count / 1000))} kB` : `${(count / 1e6).toFixed(1)} MB`;
   const change = (from: string, to: string) => (from === to ? to : `${from} → ${to}`);
   const measure = new Intl.NumberFormat('en', { maximumSignificantDigits: 4 });
+  const unit = result.unit ?? 'units';
   const facts: Record<string, string> = {
     '#name': result.name,
-    '#size': result.size.map((length) => length.toFixed(1)).join(' × '),
+    '#size': result.size.map((length) => length.toFixed(1)).join(' × ') + (result.unit ? ` ${result.unit}` : ''),
     // STL and OBJ files don't say which unit they use.
-    '#volume': result.volume === undefined ? '–' : `${measure.format(result.volume)} units³`,
-    '#area': `${measure.format(result.area)} units²`,
+    '#volume': result.volume === undefined ? '–' : `${measure.format(result.volume)} ${unit}³`,
+    '#area': `${measure.format(result.area)} ${unit}²`,
     '#watertight': result.watertight ? 'Yes' : 'No',
     '#triangles': change(number.format(result.sourceTriangles), number.format(result.triangles)),
     '#bytes': change(bytes(result.sourceBytes), bytes(result.glbBytes)),
