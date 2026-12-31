@@ -25,6 +25,7 @@ mod meshopt;
 pub mod model;
 pub mod obj;
 pub mod optimize;
+mod paint;
 pub mod render;
 pub mod stl;
 mod surface;

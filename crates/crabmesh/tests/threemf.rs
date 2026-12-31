@@ -332,6 +332,108 @@ fn projects_with_a_file_for_each_object() {
     assert!(e.0.contains("lacks the file '3d/objects/part_1.model'"), "{e}");
 }
 
+/// How many triangles each filament has.
+fn filaments(m: &Model) -> Vec<(&str, usize)> {
+    let mut out: Vec<_> = m.parts.iter().map(|p| (m.materials[p.material].name.as_str(), p.indices.len() / 3)).collect();
+    out.sort();
+    out
+}
+
+/// A project as OrcaSlicer writes it: an object with parts in a file of its own, and settings beside it.
+fn project(settings: &str, colours: &str, paint: impl Fn(usize) -> String) -> Model {
+    let component = |id: u32, x: u32| {
+        format!("<component p:path=\"/3D/Objects/o.model\" objectid=\"{id}\" transform=\"1 0 0 0 1 0 0 0 1 {x} 0 0\"/>")
+    };
+    let root = model(
+        "",
+        &format!("<object id=\"8\"><components>{}{}{}</components></object>", component(1, 0), component(1, 5), component(3, 10)),
+        "<item objectid=\"8\"/>",
+    );
+    let object = model("", &format!("<object id=\"1\">{0}</object><object id=\"3\">{0}</object>", mesh([1.0; 3], paint)), "");
+    let files = [
+        ("_rels/.rels", RELS),
+        ("3D/3dmodel.model", &root),
+        ("3D/Objects/o.model", &object),
+        ("Metadata/model_settings.config", settings),
+        ("Metadata/project_settings.config", colours),
+    ];
+    parse(&zip(&files, Pack::Deflate), Format::ThreeMf, None).unwrap()
+}
+
+const FILAMENTS: &str = r##"{"filament_colour": ["#FF0000", "#00FF00", "#0000FFFF"], "layer_height": "0.2"}"##;
+
+fn parts(object: &str, extruders: [&str; 3], last: &str) -> String {
+    let part = |id: u32, extruder: &str, subtype: &str| {
+        let extruder = if extruder.is_empty() { String::new() } else { format!("<metadata key=\"extruder\" value=\"{extruder}\"/>") };
+        format!("<part id=\"{id}\" subtype=\"{subtype}\"><metadata key=\"name\" value=\"a &amp; b\"/>{extruder}</part>")
+    };
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<config><object id=\"8\"><metadata key=\"extruder\" value=\"{object}\"/>{}{}{}</object>\
+         <plate><metadata key=\"extruder\" value=\"9\"/></plate></config>",
+        part(1, extruders[0], "normal_part"), part(1, extruders[1], "normal_part"), part(3, extruders[2], last)
+    )
+}
+
+#[test]
+fn parts_have_the_colour_of_their_filament() {
+    let plain = |_| String::new();
+    // Two parts share a shape, and the last has nothing of its own.
+    let m = project(&parts("3", ["1", "2", ""], "normal_part"), FILAMENTS, plain);
+    assert_eq!(filaments(&m), [("Filament 1", 12), ("Filament 2", 12), ("Filament 3", 12)]);
+    let red = m.materials.iter().find(|m| m.name == "Filament 1").unwrap();
+    assert_eq!(red.color, [1.0, 0.0, 0.0, 1.0]);
+    assert!(!m.takes_color());
+
+    // Numbers without a filament fall back to the object, and that to the first.
+    let m = project(&parts("2", ["0", "7", "2"], "normal_part"), FILAMENTS, plain);
+    assert_eq!(filaments(&m), [("Filament 2", 36)]);
+    let m = project(&parts("9", ["", "", ""], "normal_part"), FILAMENTS, plain);
+    assert_eq!(filaments(&m), [("Filament 1", 36)]);
+
+    for helper in ["modifier_part", "negative_part", "support_blocker", "support_enforcer"] {
+        let m = project(&parts("1", ["", "", "2"], helper), FILAMENTS, plain);
+        assert_eq!((filaments(&m), m.facts.triangles), (vec![("Filament 1", 24)], 24), "{helper}");
+    }
+}
+
+#[test]
+fn unreadable_settings_only_cost_the_colours() {
+    let plain = |_| String::new();
+    let good = parts("2", ["", "", ""], "normal_part");
+    for colours in ["", "{", "[]", "{}", r#"{"filament_colour": 5}"#, r#"{"filament_colour": ["", "blue"]}"#] {
+        assert_eq!(filaments(&project(&good, colours, plain)), [("", 36)], "{colours}");
+    }
+    for settings in ["", "<config>", "<config><object id=\"x\"/>", "<config><object id=\"8\"><part/></object></config>"] {
+        assert_eq!(filaments(&project(settings, FILAMENTS, plain)), [("Filament 1", 36)], "{settings}");
+    }
+}
+
+#[test]
+fn painted_colours_cut_triangles() {
+    // One triangle all green, one cut in four with a blue corner. Its three neighbours are cut to fit.
+    let paint = |i| match i {
+        0 => " paint_color=\"8\"".into(),
+        6 => " paint_color=\"0C0003\"".into(),
+        _ => String::new(),
+    };
+    let mut m = project(&parts("1", ["", "", ""], "normal_part"), FILAMENTS, paint);
+    assert_eq!(m.facts.triangles, 36, "facts are about the file");
+    assert!(m.facts.watertight && close(m.facts.volume.unwrap(), 3.0));
+    let count = |m: &Model, name| filaments(m).iter().find(|f| f.0 == name).unwrap().1;
+    assert_eq!((count(&m, "Filament 2"), count(&m, "Filament 3")), (3, 3));
+    assert_eq!(m.triangle_count(), 3 * (12 + 3 + 3));
+
+    let again = parse(&glb::write(&m, false), Format::Glb, None).unwrap();
+    assert!(again.facts.watertight, "cutting opens no gaps");
+    assert!(close(again.facts.area, m.facts.area));
+    m.optimize(Simplify::None);
+    assert_eq!(m.triangle_count(), 54);
+
+    // With one filament there is nothing to tell apart.
+    let m = project(&parts("1", ["", "", ""], "normal_part"), r##"{"filament_colour": ["#FF0000"]}"##, paint);
+    assert_eq!(filaments(&m), [("Filament 1", 36)]);
+}
+
 #[test]
 fn only_what_is_placed_counts() {
     let objects = format!("<object id=\"1\">{0}</object><object id=\"2\">{0}</object>", cuboid([1.0; 3]));

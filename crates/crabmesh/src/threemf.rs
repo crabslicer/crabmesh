@@ -1,7 +1,8 @@
 //! 3MF: a ZIP with XML inside, as 3D printing programs write it.
 //!
 //! Reads every object that the file places on the build plate, with its colours. Lengths become millimetres.
-//! Triangles take the colour of their first corner. Textures, beam lattices and slices are ignored.
+//! Projects from Bambu Studio and OrcaSlicer get the colours of their filaments, also where they are painted on.
+//! Otherwise triangles take the colour of their first corner. Textures, beam lattices and slices are ignored.
 
 use std::collections::HashMap;
 
@@ -11,6 +12,7 @@ use crate::{
     Facts, Material, Model, Part, Result, err,
     facts::Measure,
     model::{srgb_to_linear, usable},
+    paint::Painted,
     zip::Archive,
 };
 
@@ -37,10 +39,12 @@ pub fn parse(bytes: &[u8]) -> Result<Model> {
         }
     }
 
+    let settings = Settings::read(&archive, &mut package);
     let (materials, palette) = reduce(std::mem::take(&mut package.materials));
     let mut scene = Scene {
         package: &package,
         palette: &palette,
+        settings: &settings,
         parts: Vec::new(),
         part_of: HashMap::new(),
         measure: Measure::default(),
@@ -50,7 +54,7 @@ pub fn parse(bytes: &[u8]) -> Result<Model> {
     let unit = package.unit;
     let scale = [[unit, 0.0, 0.0], [0.0, unit, 0.0], [0.0, 0.0, unit], [0.0; 3]];
     for item in &package.items {
-        scene.place(item, &scale, 0)?;
+        scene.place(item, &scale, 0, 0)?;
     }
     if package.lattice && scene.parts.is_empty() {
         return err("the 3MF describes its shape as a beam lattice, which isn't supported");
@@ -92,6 +96,10 @@ struct Object {
     /// For each triangle; empty while all have `material`.
     materials: Vec<u32>,
     material: u32,
+    /// Triangles that are painted in a slicer, and how; see [`Painted`].
+    paint: Vec<(u32, String)>,
+    /// The most pieces that this can make.
+    paint_size: usize,
     components: Vec<Placed>,
 }
 
@@ -358,6 +366,11 @@ fn triangle(tag: &BytesStart, object: &mut Object, groups: &HashMap<u32, Vec<u32
             "v3" => &mut corners[2],
             "pid" => group.insert(0),
             "p1" => index.insert(0),
+            "paint_color" if !value.is_empty() => {
+                object.paint_size += value.len();
+                object.paint.push((object.triangles.len() as u32, value.into_owned()));
+                continue;
+            }
             _ => continue,
         };
         let Ok(number) = value.trim().parse() else { return err("the 3MF has an unreadable triangle") };
@@ -380,10 +393,93 @@ fn triangle(tag: &BytesStart, object: &mut Object, groups: &HashMap<u32, Vec<u32
     Ok(())
 }
 
+/// What Bambu Studio and OrcaSlicer keep next to the model.
+#[derive(Default)]
+struct Settings {
+    /// The material of each filament.
+    filaments: Vec<u32>,
+    /// By number, for objects on the build plate.
+    objects: HashMap<u32, ObjectSettings>,
+}
+
+#[derive(Default)]
+struct ObjectSettings {
+    /// Counted from 1; 0 when it isn't told.
+    filament: u32,
+    parts: Vec<PartSettings>,
+}
+
+struct PartSettings {
+    object: u32,
+    filament: u32,
+    /// Changes settings, supports or cuts something away.
+    helper: bool,
+}
+
+impl Settings {
+    /// The model is fine without these, so whatever can't be read is left out.
+    fn read(archive: &Archive, package: &mut Package) -> Self {
+        let mut settings = Self::default();
+        let Ok(file) = archive.read("Metadata/project_settings.config") else { return settings };
+        let project: serde_json::Value = serde_json::from_reader(file).unwrap_or_default();
+        for (i, color) in project["filament_colour"].as_array().into_iter().flatten().enumerate() {
+            let color = color.as_str().and_then(|c| color_of(c).ok());
+            settings.filaments.push(color.map_or(0, |c| package.material(format!("Filament {}", i + 1), c)));
+        }
+        if !settings.filaments.is_empty() {
+            settings.objects = read_objects(archive).unwrap_or_default();
+        }
+        settings
+    }
+
+    fn material(&self, filament: u32) -> Option<u32> {
+        self.filaments.get((filament as usize).checked_sub(1)?).copied()
+    }
+}
+
+fn read_objects(archive: &Archive) -> Result<HashMap<u32, ObjectSettings>> {
+    let mut objects: HashMap<u32, ObjectSettings> = HashMap::new();
+    let mut current: Option<u32> = None;
+    let mut in_part = false;
+    read_xml(archive, "Metadata/model_settings.config", |event| {
+        let (tag, empty) = match event {
+            Tag::Open(tag, empty) => (tag, empty),
+            Tag::Close(name) => {
+                in_part &= name != "part";
+                current = current.filter(|_| name != "object");
+                return Ok(());
+            }
+        };
+        if tag.local_name().as_ref() == "object" && !empty {
+            current = optional(tag, "id")?;
+        }
+        let Some(object) = current.map(|id| objects.entry(id).or_default()) else { return Ok(()) };
+        match tag.local_name().as_ref() {
+            "part" => {
+                let kind = attribute(tag, "subtype")?;
+                let helper = kind.is_some_and(|k| !k.is_empty() && k != "normal_part");
+                object.parts.push(PartSettings { object: required(tag, "id")?, filament: 0, helper });
+                in_part = !empty;
+            }
+            "metadata" if attribute(tag, "key")?.as_deref() == Some("extruder") => {
+                let filament = optional(tag, "value")?.unwrap_or(0);
+                match object.parts.last_mut().filter(|_| in_part) {
+                    Some(part) => part.filament = filament,
+                    None => object.filament = filament,
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    })?;
+    Ok(objects)
+}
+
 /// Puts objects where they belong, with one part for each material.
 struct Scene<'a> {
     package: &'a Package,
     palette: &'a [u32],
+    settings: &'a Settings,
     parts: Vec<Part>,
     part_of: HashMap<u32, usize>,
     measure: Measure,
@@ -393,12 +489,13 @@ struct Scene<'a> {
 }
 
 impl Scene<'_> {
-    fn place(&mut self, placed: &Placed, outer: &Transform, depth: usize) -> Result<()> {
+    /// `filament` is that of whatever it is part of.
+    fn place(&mut self, placed: &Placed, outer: &Transform, filament: u32, depth: usize) -> Result<()> {
         let Some(object) = self.package.files.get(&placed.path).and_then(|f| f.get(&placed.object)) else {
             return err(format!("the 3MF places object {}, which isn't there", placed.object));
         };
         self.visits += 1;
-        self.triangles += object.triangles.len().max(object.positions.len() / 3);
+        self.triangles += object.triangles.len().max(object.positions.len() / 3) + object.paint_size;
         if depth > DEEPEST {
             return err("the 3MF nests objects too deeply");
         }
@@ -409,23 +506,66 @@ impl Scene<'_> {
             return Ok(());
         }
         let transform = combine(&placed.transform, outer);
-        self.add(object, &transform);
-        object.components.iter().try_for_each(|c| self.place(c, &transform, depth + 1))
+        // Slicers know objects on the plate, and the parts right inside them.
+        let settings = self.settings.objects.get(&placed.object).filter(|_| depth == 0);
+        let filament = match settings {
+            Some(settings) if self.settings.material(settings.filament).is_some() => settings.filament,
+            _ => filament.max(1),
+        };
+        self.add(object, &transform, filament);
+        object.components.iter().enumerate().try_for_each(|(i, component)| {
+            let same = |part: &&PartSettings| part.object == component.object;
+            // Parts can share a shape, and then only their order tells them apart.
+            let part = settings.and_then(|s| s.parts.get(i).filter(same).or_else(|| s.parts.iter().find(same)));
+            if part.is_some_and(|p| p.helper) {
+                return Ok(());
+            }
+            // An object with a single part has its filament for itself.
+            let own = part.map(|p| p.filament).filter(|&f| self.settings.material(f).is_some());
+            let own = own.filter(|_| object.components.len() > 1);
+            self.place(component, &transform, own.unwrap_or(filament), depth + 1)
+        })
     }
 
-    fn add(&mut self, object: &Object, transform: &Transform) {
+    fn add(&mut self, object: &Object, transform: &Transform, filament: u32) {
         const NEW: u32 = u32::MAX;
 
+        for corners in &object.triangles {
+            let points = corners.map(|c| apply(transform, object.positions[c as usize]));
+            if points.iter().all(usable) {
+                self.measure.triangle(points);
+            }
+        }
+        self.measure.end_body();
+
+        // Paint cuts triangles into smaller ones.
+        let painted = (!object.paint.is_empty() && self.settings.filaments.len() > 1)
+            .then(|| Painted::new(&object.positions, &object.triangles, &object.paint));
+        let (positions, count) = match &painted {
+            Some(painted) => (&painted.positions, painted.pieces.len()),
+            None => (&object.positions, object.triangles.len()),
+        };
+        let corners = |i: u32| match &painted {
+            Some(painted) => painted.pieces[i as usize].corners,
+            None => object.triangles[i as usize],
+        };
+        let base = self.settings.material(filament).unwrap_or(0);
+        let material = |i: u32| {
+            let piece = painted.as_ref().map(|p| p.pieces[i as usize]);
+            let source = piece.map_or(i, |p| p.source);
+            let own = object.materials.get(source as usize).copied().unwrap_or(object.material);
+            let own = if own == 0 { base } else { own };
+            self.palette[piece.and_then(|p| self.settings.material(p.filament)).unwrap_or(own) as usize]
+        };
+
         // By material, so that each needs one pass over the triangles that use it.
-        let material =
-            |i: u32| self.palette[object.materials.get(i as usize).copied().unwrap_or(object.material) as usize];
-        let mut order: Vec<u32> = (0..object.triangles.len() as u32).collect();
-        if !object.materials.is_empty() {
+        let mut order: Vec<u32> = (0..count as u32).collect();
+        if painted.is_some() || !object.materials.is_empty() {
             order.sort_by_key(|&i| material(i));
         }
         let [x, y, z, _] = transform;
         let mirrored = dot(x, &cross(y, z)) < 0.0;
-        let mut moved = vec![NEW; object.positions.len()];
+        let mut moved = vec![NEW; positions.len()];
         for run in order.chunk_by(|&a, &b| material(a) == material(b)) {
             let material = material(run[0]);
             let part = *self.part_of.entry(material).or_insert_with(|| {
@@ -434,15 +574,14 @@ impl Scene<'_> {
             });
             let part = &mut self.parts[part];
             for &i in run {
-                let mut corners = object.triangles[i as usize];
+                let mut corners = corners(i);
                 if mirrored {
                     corners.swap(1, 2);
                 }
-                let points = corners.map(|c| apply(transform, object.positions[c as usize]));
+                let points = corners.map(|c| apply(transform, positions[c as usize]));
                 if !points.iter().all(usable) {
                     continue;
                 }
-                self.measure.triangle(points);
                 for (corner, point) in corners.into_iter().zip(points) {
                     let index = &mut moved[corner as usize];
                     if *index == NEW {
@@ -453,12 +592,11 @@ impl Scene<'_> {
                 }
             }
             if run.len() < order.len() {
-                for corner in run.iter().flat_map(|&i| object.triangles[i as usize]) {
+                for corner in run.iter().flat_map(|&i| corners(i)) {
                     moved[corner as usize] = NEW;
                 }
             }
         }
-        self.measure.end_body();
     }
 }
 

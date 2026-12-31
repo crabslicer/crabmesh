@@ -12,6 +12,7 @@
 
   <p>
     <a href="https://srs.github.io/crabmesh/"><strong>Try the demo</strong></a> ·
+    <a href="#features"><strong>Features</strong></a> ·
     <a href="#large-files-little-memory"><strong>Memory</strong></a> ·
     <a href="#where-it-stands"><strong>Status</strong></a> ·
     <a href="docs/development.md"><strong>Development</strong></a>
@@ -31,7 +32,7 @@ browser, no graphics card and no C++ code, so it runs wherever Rust or WebAssemb
 
 - **No heavy sandbox:** a thumbnail comes from a small software renderer, not from Chrome in a container. The command is
   one file of about 1 MB.
-- **Convert in a web page:** the same code is about 260 kB of WebAssembly, compressed, and the model never leaves the
+- **Convert in a web page:** the same code is about 280 kB of WebAssembly, compressed, and the model never leaves the
   computer.
 - **Little memory:** large STL files are simplified while they are read, so they never have to fit in memory.
 - **Small files:** triangles are reduced, positions quantized and everything packed with meshopt, which three.js and
@@ -109,6 +110,44 @@ const { size, area, volume, watertight } = model; // of the original, before sim
 model.free();
 ```
 
+## Features
+
+**Reads**
+
+| | |
+|---|---|
+| **STL** | Binary and text, as a stream, simplified while it is read. |
+| **OBJ** | Polygons, normals, and colours, opacity, metalness and roughness from an MTL file. |
+| **3MF** | Everything on the build plate, in place: copies, assemblies, mirrored parts and projects of several files. All units, as millimetres. Colours for objects and triangles, also mixed and layered ones. |
+| **OrcaSlicer and Bambu Studio projects** | The filament colour of each object and part, and colours painted on with the brush. Modifiers, negative parts and support shapes are left out. |
+| **GLB** | Its own files, and those of others. Textures, skins and animations are ignored. |
+
+**Converts to GLB**
+
+- Welds, simplifies and reorders triangles. By itself it decides how many to keep; you can also give a share, or keep all.
+- Quantizes positions and compresses with meshopt, or writes plain GLB for readers without it.
+- Keeps borders between colours in place, so that no cracks open.
+- Turns models with Z up the way glTF wants them.
+
+**Takes pictures**
+
+- PNG with a transparent background, up to 4096 × 4096 pixels, with smooth edges and a soft floor shadow.
+- Styles: solid, solid with edges, and mesh lines.
+- A colour for models without one, and smooth shading that keeps corners sharp.
+- Any camera, written as in model-viewer, or front, back, left, right, top, bottom and iso.
+- Up to 16 views in one picture, and turntables as animated PNG.
+
+**Measures**
+
+- Triangles, size, surface area, volume and whether the model is watertight, all of the original file.
+- STL of any size in about 2 MB of memory. As text, or as JSON for other programs.
+
+**Runs**
+
+- As a Rust library, a command, a WASI module and a JavaScript module for browsers.
+- In the [demo](https://srs.github.io/crabmesh/), where you turn the model by dragging, change its look, and save the GLB and pictures.
+- On files from strangers: broken ones give an error, and small ones that unpack to something huge are refused.
+
 ## Large files, little memory
 
 The most memory in use while converting one STL, and the time it took, on an Apple silicon Mac. The other column is
@@ -140,20 +179,12 @@ The library keeps no global state and touches no files or network.
 
 ## Where it stands
 
-- [x] Read STL, binary and text, as a stream
-- [x] Read OBJ, with normals and MTL colours
-- [x] Read 3MF, with units, colours, placed copies and projects of several files
-- [x] Simplify, and write GLB with or without meshopt compression
-- [x] Thumbnails with a soft shadow, framed as model-viewer does
-- [x] Edges, mesh lines, colours and smooth shading
-- [x] Several views in one picture, and turntables
-- [x] Size, area, volume and whether a model is watertight
-- [x] A command, a WASI module and a browser demo
+Everything under [Features](#features) works today. Not there yet:
+
 - [ ] Packages on crates.io and npm
-- [ ] OBJ as a stream
+- [ ] OBJ and 3MF simplified while they are read, as STL is
 - [ ] Textures, and colours that change within a triangle
-- [ ] Beam lattices in 3MF
-- [ ] Filament colours of Bambu Studio and OrcaSlicer projects, which they keep outside the 3MF standard
+- [ ] Beam lattices in 3MF, which are left out
 - [ ] Concave OBJ polygons with more than three corners, which can come out wrong today
 
 STEP files need a CAD kernel, and are not planned.
