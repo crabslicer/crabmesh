@@ -119,7 +119,7 @@ model.free();
 | Format | What is read |
 |---|---|
 | **STL** | Binary and text. |
-| **OBJ** | Polygons, normals, and colours, opacity, metalness and roughness from an MTL file. |
+| **OBJ** | Polygons of any shape, normals, and colours, opacity, metalness and roughness from an MTL file. |
 | **3MF** | Everything on the build plate, in place: copies, assemblies, mirrored parts and projects of several files. All units, as millimetres. Colours for objects and triangles, also mixed and layered ones. |
 | **OrcaSlicer and Bambu Studio projects** | The filament colour of each object and part, and colours painted on with the brush. Modifiers, negative parts and support shapes are left out. |
 | **GLB** | Its own files, and those of others. Textures, skins and animations are ignored. |
@@ -200,7 +200,6 @@ Everything under [Features](#features) works today. Not there yet:
 - [ ] Packages on crates.io and npm
 - [ ] Textures, and colours that change within a triangle
 - [ ] Beam lattices in 3MF, which are left out
-- [ ] Concave OBJ polygons with more than three corners, which can come out wrong today
 
 STEP files need a CAD kernel, and are not planned.
 

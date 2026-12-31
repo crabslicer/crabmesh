@@ -27,6 +27,7 @@ pub mod model;
 pub mod obj;
 pub mod optimize;
 mod paint;
+mod polygon;
 mod reader;
 pub mod render;
 pub mod stl;

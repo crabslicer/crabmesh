@@ -343,3 +343,20 @@ fn readers_need_triangles() {
         }
     }
 }
+
+#[test]
+fn concave_obj_faces_stay_inside_their_outline() {
+    // An L-shaped block whose top and bottom are single faces, once for each corner that they can start at.
+    let l = [[0, 0], [6, 0], [6, 2], [2, 2], [2, 6], [0, 6]];
+    for start in 0..6 {
+        let mut text: String = l.iter().flat_map(|[x, y]| [0, 1].map(|z| format!("v {x} {y} {z}\n"))).collect();
+        let (low, high) = (|i: usize| i % 6 * 2 + 1, |i: usize| i % 6 * 2 + 2);
+        let list = |corners: Vec<usize>| corners.iter().map(|c| format!(" {c}")).collect::<String>();
+        text += &format!("f{}\n", list((start..start + 6).map(high).collect()));
+        text += &format!("f{}\n", list((start..start + 6).rev().map(low).collect()));
+        text += &(0..6).map(|i| format!("f{}\n", list(vec![low(i), low(i + 1), high(i + 1), high(i)]))).collect::<String>();
+        let facts = parse(text.as_bytes(), Format::Obj, None).unwrap().facts;
+        assert!(facts.watertight);
+        assert_eq!((facts.triangles, facts.volume, facts.area), (20, Some(20.0), 64.0), "{start}");
+    }
+}

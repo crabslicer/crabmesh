@@ -9,6 +9,7 @@ use crate::{
     blocks::Blocks,
     err,
     model::{srgb_to_linear, usable},
+    polygon::triangulate,
 };
 
 pub fn parse(bytes: &[u8], mtl: Option<&[u8]>) -> Result<Model> {
@@ -167,9 +168,14 @@ impl Reader {
                 self.blocks.add_part(self.material, has_normals)
             })
         };
-        for i in 1..face.len() - 1 {
-            self.triangle(part, [face[0], face[i], face[i + 1]].map(|(v, n)| (v, n.filter(|_| has_normals))));
+        let triangle = |reader: &mut Self, corners: [usize; 3]| {
+            reader.triangle(part, corners.map(|i| (face[i].0, face[i].1.filter(|_| has_normals))));
+        };
+        if face.len() == 3 {
+            return triangle(self, [0, 1, 2]);
         }
+        let points: Vec<_> = face.iter().map(|(v, _)| self.positions[*v as usize]).collect();
+        triangulate(&points).into_iter().for_each(|t| triangle(self, t));
     }
 
     fn triangle(&mut self, part: usize, corners: [Corner; 3]) {
