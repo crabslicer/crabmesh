@@ -1,10 +1,12 @@
 /** Sample models, made here rather than downloaded. */
+import { zip } from './zip';
 
 type Point = [number, number, number];
 
 export const SAMPLES: Record<string, { name: string; make: () => Blob }> = {
   gear: { name: 'gear.stl', make: gear },
   knot: { name: 'knot.stl', make: knot },
+  train: { name: 'gear-train.3mf', make: train },
 };
 
 function stl(triangles: Point[][]): Blob {
@@ -19,6 +21,10 @@ function stl(triangles: Point[][]): Blob {
 
 /** A flat gear with a round bore, standing on edge. */
 function gear(): Blob {
+  return stl(gearTriangles());
+}
+
+function gearTriangles(): Point[][] {
   const teeth = 18;
   const steps = teeth * 8;
   const ring = (radius: (step: number) => number, z: number) =>
@@ -42,7 +48,7 @@ function gear(): Blob {
   band(back.outer, back.inner);
   band(back.inner, front.inner);
 
-  return stl(triangles);
+  return triangles;
 }
 
 /** A trefoil knot: 2000 rings of 100 points. */
@@ -87,4 +93,86 @@ function knot(): Blob {
   }
 
   return stl(triangles);
+}
+
+/** Three gears that mesh, on pins in a base plate. The outer two are one object, placed twice. */
+function train(): Blob {
+  const distance = 75;
+  const circle = (radius: number, x = 0, from = 0, to = 2 * Math.PI, steps = 64) =>
+    Array.from({ length: steps }, (_, i) => {
+      const angle = from + ((to - from) * i) / steps;
+      return [x + Math.cos(angle) * radius, Math.sin(angle) * radius];
+    });
+  const quarter = Math.PI / 2;
+  const plate = [
+    ...circle(45, distance, -quarter, quarter, 48),
+    ...circle(45, -distance, quarter, 3 * quarter, 48),
+  ];
+  const turned = (degrees: number, x: number, z: number) => {
+    const [cos, sin] = [Math.cos((degrees * Math.PI) / 180), Math.sin((degrees * Math.PI) / 180)];
+    return `transform="${cos} ${sin} 0 ${-sin} ${cos} 0 0 0 1 ${x} 0 ${z}"`;
+  };
+
+  // The middle gear has a tooth where its neighbours have a gap.
+  const [tooth, gap] = [-12.5, -2.5];
+  const model = `<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+<resources>
+<basematerials id="1">
+<base name="Orange" displaycolor="#E2562C"/>
+<base name="Blue" displaycolor="#3B7DD8"/>
+<base name="Slate" displaycolor="#5B6B70"/>
+</basematerials>
+<object id="2" pid="1" pindex="0">${mesh(gearTriangles())}</object>
+<object id="3" pid="1" pindex="1">${mesh(gearTriangles())}</object>
+<object id="4" pid="1" pindex="2">${mesh(prism(plate, 0, 6))}</object>
+<object id="5" pid="1" pindex="2">${mesh(prism(circle(11), 3, 26))}</object>
+<object id="6"><components>
+<component objectid="4"/>
+${[-distance, 0, distance].map((x) => `<component objectid="5" ${turned(0, x, 0)}/>`).join('\n')}
+</components></object>
+</resources>
+<build>
+<item objectid="6"/>
+<item objectid="2" ${turned(gap, -distance, 15)}/>
+<item objectid="3" ${turned(tooth, 0, 15)}/>
+<item objectid="2" ${turned(gap, distance, 15)}/>
+</build>
+</model>`;
+
+  return new Blob([zip('3D/3dmodel.model', new TextEncoder().encode(model))]);
+}
+
+/** An upright solid. The outline goes anticlockwise around the origin, which sees all of it. */
+function prism(outline: number[][], bottom: number, top: number): Point[][] {
+  return outline.flatMap(([ax, ay], i) => {
+    const [bx, by] = outline[(i + 1) % outline.length];
+    const [a, b, c, d]: Point[] = [
+      [ax, ay, bottom],
+      [bx, by, bottom],
+      [bx, by, top],
+      [ax, ay, top],
+    ];
+    return [
+      [a, b, c],
+      [a, c, d],
+      [[0, 0, top], d, c],
+      [[0, 0, bottom], b, a],
+    ];
+  });
+}
+
+/** 3MF lists each vertex once and refers to it by number. */
+function mesh(triangles: Point[][]): string {
+  const ids = new Map<string, number>();
+  const faces = triangles.map((triangle) => {
+    const corners = triangle.map(([x, y, z]) => {
+      const vertex = `<vertex x="${x.toFixed(4)}" y="${y.toFixed(4)}" z="${z.toFixed(4)}"/>`;
+      if (!ids.has(vertex)) ids.set(vertex, ids.size);
+      return ids.get(vertex);
+    });
+    return `<triangle v1="${corners[0]}" v2="${corners[1]}" v3="${corners[2]}"/>`;
+  });
+
+  return `<mesh><vertices>${[...ids.keys()].join('')}</vertices><triangles>${faces.join('')}</triangles></mesh>`;
 }

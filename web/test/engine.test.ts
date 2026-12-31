@@ -3,40 +3,13 @@ import { beforeAll, describe, expect, test } from 'bun:test';
 
 import init, { Model, StlReader } from '../engine/crabmesh_web';
 import { SAMPLES } from '../src/samples';
+import { zip } from '../src/zip';
 
 const bytesOf = async (blob: Blob) => new Uint8Array(await blob.arrayBuffer());
 const textOf = (bytes: Uint8Array, from: number, to: number) => new TextDecoder().decode(bytes.slice(from, to));
 
 const OBJ = new TextEncoder().encode('v 0 0 0\nv 1 0 0\nv 0 2 0\nusemtl red\nf 1 2 3\n');
 const MTL = new TextEncoder().encode('newmtl red\nKd 1 0 0\n');
-
-/** A ZIP with one uncompressed file. */
-function storedZip(name: string, content: Uint8Array): Uint8Array {
-  const parts: number[] = [];
-  const u16 = (...values: number[]) => values.forEach((v) => parts.push(v & 255, (v >> 8) & 255));
-  const u32 = (...values: number[]) => values.forEach((v) => u16(v & 0xffff, v >>> 16));
-  const common = () => {
-    u16(20, 0, 0, 0, 0);
-    u32(Bun.hash.crc32(content), content.length, content.length, name.length);
-  };
-  const text = [...new TextEncoder().encode(name)];
-
-  u32(0x04034b50);
-  common();
-  parts.push(...text, ...content);
-  const start = parts.length;
-  u32(0x02014b50);
-  u16(20);
-  common();
-  parts.push(...new Array(14).fill(0), ...text);
-  const size = parts.length - start;
-  u32(0x06054b50, 0);
-  u16(1, 1);
-  u32(size, start);
-  u16(0);
-
-  return new Uint8Array(parts);
-}
 
 beforeAll(async () => {
   await init({ module_or_path: await Bun.file(new URL('../engine/crabmesh_web_bg.wasm', import.meta.url)).arrayBuffer() });
@@ -162,7 +135,7 @@ describe('Model', () => {
     const model = `<model unit="centimeter"><resources><object id="1"><mesh><vertices><vertex x="0" y="0" z="0"/>
       <vertex x="4" y="0" z="0"/><vertex x="0" y="3" z="0"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/>
       </triangles></mesh></object></resources><build><item objectid="1"/></build></model>`;
-    const bytes = storedZip('3D/3dmodel.model', new TextEncoder().encode(model));
+    const bytes = zip('3D/3dmodel.model', new TextEncoder().encode(model));
 
     const plate = new Model(bytes, 'plate.3mf', undefined, undefined, true);
     expect([[...plate.size], plate.unit, plate.area]).toEqual([[40, 0, 30], 'mm', 600]);
@@ -181,7 +154,21 @@ describe('Model', () => {
 });
 
 describe('sample models', () => {
-  test.each(Object.entries(SAMPLES))('%s is closed, with every edge shared by two triangles', async (_, sample) => {
+  test('the gear train has colours, a unit and solid parts', async () => {
+    const { name, make } = SAMPLES.train;
+    const model = new Model(await bytesOf(make()), name, undefined, undefined, true);
+    expect([model.watertight, model.takesColor, model.unit]).toEqual([true, false, 'mm']);
+    // The plate decides the size, and the pins the height: Z has become Y.
+    expect([...model.size].map(Math.round)).toEqual([240, 26, 90]);
+    // Three gears, of which one weighs in at 52,839 mm³, a plate and three pins.
+    const plate = (Math.PI * 45 ** 2 + 150 * 90) * 6;
+    const pins = 3 * Math.PI * 11 ** 2 * 23;
+    expect(Math.abs(model.volume! / (3 * 52_839 + plate + pins) - 1)).toBeLessThan(0.005);
+    model.free();
+  });
+
+  const stls = Object.entries(SAMPLES).filter(([, sample]) => sample.name.endsWith('.stl'));
+  test.each(stls)('%s is closed, with every edge shared by two triangles', async (_, sample) => {
     const bytes = await bytesOf(sample.make());
     const view = new DataView(bytes.buffer);
     const count = view.getUint32(80, true);
