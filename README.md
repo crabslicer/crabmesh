@@ -207,7 +207,12 @@ The library keeps no global state and touches no files or network.
 
 Everything under [Features](#features) works today. Not there yet:
 
-- [ ] Packages on crates.io and npm
+- [ ] More models, systems and browsers to try it on ([#7](https://github.com/crabslicer/crabmesh/issues/7))
+- [ ] Packages on crates.io ([#1](https://github.com/crabslicer/crabmesh/issues/1)) and npm ([#2](https://github.com/crabslicer/crabmesh/issues/2))
+- [ ] Ready-made downloads of the command ([#3](https://github.com/crabslicer/crabmesh/issues/3))
+- [ ] GLB files with Draco, and with sparse or empty accessors ([#4](https://github.com/crabslicer/crabmesh/issues/4))
+- [ ] glTF files that are not GLB ([#5](https://github.com/crabslicer/crabmesh/issues/5))
+- [ ] PLY and AMF files ([#6](https://github.com/crabslicer/crabmesh/issues/6))
 
 STEP files need a CAD kernel, and are not planned.
 
