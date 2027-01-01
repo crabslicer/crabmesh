@@ -1,5 +1,5 @@
 <div align="center">
-  <a href="https://crabslicer.github.io/crabmesh/">
+  <a href="https://crabslicer.org/crabmesh/">
     <img src="docs/logo.svg" alt="" width="180">
   </a>
   <h1>CrabMesh</h1>
@@ -11,7 +11,7 @@
   </p>
 
   <p>
-    <a href="https://crabslicer.github.io/crabmesh/"><strong>Try the demo</strong></a> ·
+    <a href="https://crabslicer.org/crabmesh/"><strong>Try the demo</strong></a> ·
     <a href="#features"><strong>Features</strong></a> ·
     <a href="#large-files-little-memory"><strong>Memory</strong></a> ·
     <a href="#where-it-stands"><strong>Status</strong></a> ·
@@ -41,7 +41,7 @@ browser, no graphics card and no C++ code, so it runs wherever Rust or WebAssemb
 
 ## Quickstart
 
-[Open the demo](https://crabslicer.github.io/crabmesh/) and drop in an STL, OBJ or 3MF file.
+[Open the demo](https://crabslicer.org/crabmesh/) and drop in an STL, OBJ or 3MF file.
 
 On the command line:
 
@@ -158,7 +158,7 @@ model.free();
 **Runs**
 
 - As a Rust library, a command, a WASI module and a JavaScript module for browsers.
-- In the [demo](https://crabslicer.github.io/crabmesh/), where you turn the model by dragging, change its look, and save the GLB and pictures.
+- In the [demo](https://crabslicer.org/crabmesh/), where you turn the model by dragging, change its look, and save the GLB and pictures.
 - On files from strangers: broken ones give an error, and small ones that unpack to something huge are refused.
 
 ## Large files, little memory
