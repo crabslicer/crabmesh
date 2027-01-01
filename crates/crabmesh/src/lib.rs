@@ -96,14 +96,18 @@ pub fn parse(bytes: &[u8], format: Format, mtl: Option<&[u8]>) -> Result<Model> 
         Format::ThreeMf => threemf::parse(bytes)?,
         Format::Glb => glb::read(bytes)?,
     };
+
     ready(model)
 }
 
 fn ready(mut model: Model) -> Result<Model> {
     model.parts.retain(|p| !p.indices.is_empty());
+
     if model.parts.is_empty() {
         return err("the file contains no triangles");
     }
+
     model.center();
+
     Ok(model)
 }

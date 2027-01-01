@@ -20,6 +20,7 @@ pub struct Reader(Kind);
 enum Kind {
     Stl(stl::Reader),
     Obj(Box<obj::Reader>),
+
     /// Formats with their table of contents at the end, or one that is needed all along.
     Whole { bytes: Vec<u8>, format: Format, blocks: Blocks },
 }
@@ -63,6 +64,7 @@ impl Reader {
             Kind::Obj(reader) => reader.push(piece)?,
             Kind::Whole { bytes, .. } => bytes.extend_from_slice(piece),
         }
+
         Ok(())
     }
 
@@ -83,6 +85,7 @@ impl Reader {
             Kind::Whole { bytes, format: Format::ThreeMf, blocks } => project(bytes)?.build(blocks)?.facts,
             Kind::Whole { bytes, .. } => glb::read(&bytes)?.facts,
         };
+
         if facts.triangles == 0 { crate::err("the file contains no triangles") } else { Ok(facts) }
     }
 }

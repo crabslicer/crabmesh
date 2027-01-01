@@ -3,10 +3,12 @@ use crate::{Facts, Texture};
 #[derive(Debug, Clone, PartialEq)]
 pub struct Material {
     pub name: String,
+
     /// Linear RGBA.
     pub color: [f32; 4],
     pub metallic: f32,
     pub roughness: f32,
+
     /// One of [`Model::textures`], which `color` tints.
     pub texture: Option<usize>,
 }
@@ -34,14 +36,18 @@ impl Material {
 #[derive(Debug, Clone, Default)]
 pub struct Part {
     pub positions: Vec<[f32; 3]>,
+
     /// Absent means faceted: whoever draws it computes flat normals.
     pub normals: Option<Vec<[f32; 3]>>,
+
     /// Linear RGBA, which tints the material. 65535 is all of it.
     pub colors: Option<Vec<[u16; 4]>>,
+
     /// Where each vertex is on the texture, from its top left corner.
     pub uvs: Option<Vec<[f32; 2]>>,
     pub indices: Vec<u32>,
     pub material: usize,
+
     /// Built from the rods of a beam lattice, with as few triangles as will do. Only [`Simplify::To`] takes any away.
     ///
     /// [`Simplify::To`]: crate::Simplify::To
@@ -86,6 +92,7 @@ impl Part {
 
     pub(crate) fn vertex(&self, i: usize) -> Vertex {
         let blank = Vertex::default();
+
         Vertex {
             position: self.positions[i],
             normal: self.normals.as_ref().map_or(blank.normal, |n| n[i]),
@@ -100,6 +107,7 @@ impl Part {
         self.normals.iter_mut().for_each(|n| n.push(vertex.normal));
         self.colors.iter_mut().for_each(|c| c.push(vertex.color));
         self.uvs.iter_mut().for_each(|u| u.push(vertex.uv));
+
         self.positions.len() as u32 - 1
     }
 
@@ -119,6 +127,7 @@ pub struct Model {
     pub parts: Vec<Part>,
     pub materials: Vec<Material>,
     pub textures: Vec<Texture>,
+
     /// What the file held. Simplifying the model doesn't change these.
     pub facts: Facts,
 }
@@ -144,6 +153,7 @@ impl Model {
     pub fn center(&mut self) {
         let (min, max) = self.bounds();
         let c: [f32; 3] = std::array::from_fn(|i| min[i] * 0.5 + max[i] * 0.5);
+
         for p in self.parts.iter_mut().flat_map(|p| &mut p.positions) {
             *p = std::array::from_fn(|i| p[i] - c[i]);
         }
@@ -152,6 +162,7 @@ impl Model {
     /// Turn a Z-up model (CAD, 3D printing) into glTF's Y-up.
     pub fn z_up_to_y_up(&mut self) {
         self.facts.size.swap(1, 2);
+
         for part in &mut self.parts {
             for v in part.positions.iter_mut().chain(part.normals.iter_mut().flatten()) {
                 *v = [v[0], v[2], -v[1]];

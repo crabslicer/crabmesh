@@ -10,6 +10,13 @@ Without `--release` the same tests pass, but the one with 1.6 million triangles 
 
 The JavaScript module has its own tests. They need what the demo needs, below, and run with `bun run test` in `web`.
 
+## Code style
+
+Give code vertical space. A blank line goes between the steps of a function: around `if`, `match`, loops and other
+statements of several lines, before the last expression, and between what a test sets up and what it asserts. Short lines
+that belong together stay together, and so do a comment and what it is about. Fields and variants with a comment of their
+own get a blank line before them.
+
 ## Run the demo
 
 You also need [Bun](https://bun.sh).

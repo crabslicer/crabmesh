@@ -48,16 +48,20 @@ impl From<crabmesh::Error> for Failure {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{HELP}");
         return ExitCode::SUCCESS;
     }
+
     let (message, code) = match run(args) {
         Ok(()) => return ExitCode::SUCCESS,
         Err(Failure::Io(m)) => (m, 1),
         Err(Failure::Input(m)) => (m, 2),
     };
+
     eprintln!("crabmesh: {message}");
+
     ExitCode::from(code)
 }
 
@@ -70,14 +74,17 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
     let (mut views, mut turn, mut as_json) = (None, Turntable::default(), false);
 
     let mut args = args.into_iter();
+
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| Failure::Input(format!("{arg} needs a value")));
+
         match arg.as_str() {
             "--format" => format = Some(Format::from_name(&value()?)?),
             "--mtl" => {
                 let path = value()?;
                 mtl = Some((read(&path)?, path));
             }
+
             "--thumbnail" => picture = Some(value()?),
             "--plain" => compress = false,
             "--views" => views = Some(value()?),
@@ -96,12 +103,15 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
                     other => return Err(bad(format!("--up must be y or z, not '{other}'"))),
                 }
             }
+
             "--size" => {
                 let size = value()?;
                 let parsed = size.split_once('x').and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)));
+
                 (render.width, render.height) =
                     parsed.ok_or_else(|| bad(format!("--size must look like 800x600, not '{size}'")))?;
             }
+
             "--simplify" => {
                 simplify = match value()?.as_str() {
                     "auto" => Simplify::Auto,
@@ -112,10 +122,12 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
                     },
                 }
             }
+
             flag if flag.starts_with("--") => return Err(bad(format!("unknown option {flag}"))),
             _ => files.push(arg),
         }
     }
+
     let (command, input, output) = match &files[..] {
         [command, input] if command == "info" => (command, input, ""),
         [command, input, output] if command != "info" => (command, input, output.as_str()),
@@ -125,53 +137,71 @@ fn run(args: Vec<String>) -> Result<(), Failure> {
     // Only known once the command is, or a wrong command would complain about the file's name.
     let kind = || -> Result<(Format, bool), Failure> {
         let format = format.map_or_else(|| Format::from_name(input), Ok)?;
+
         Ok((format, z_up.unwrap_or(format.is_z_up())))
     };
+
     let load = || -> Result<Model, Failure> {
         let (format, z_up) = kind()?;
         let simplify = if command == "convert" { simplify } else { Simplify::None };
         let mut reader = Reader::new(format, simplify, mtl.as_ref().map(|(bytes, _)| &bytes[..]));
+
         if let Some((_, path)) = &mtl {
             add_images(&mut reader, Path::new(path));
         }
+
         let mut model = feed(input, reader)?.finish()?;
+
         if z_up {
             model.z_up_to_y_up();
         }
+
         Ok(model)
     };
+
     match command.as_str() {
         "convert" => {
             let mut model = load()?;
             let before = model.facts.triangles;
             model.optimize(simplify);
+
             let file = glb::write(&model, compress);
             write(output, &file)?;
+
             if let Some(path) = picture {
                 write(&path, &render_png(&model, &render)?)?;
             }
+
             eprintln!("{before} -> {} triangles, {} bytes", model.triangle_count(), file.len());
         }
+
         "thumbnail" => {
             let model = load()?;
             let renderer = Renderer::new(&model);
+
             let picture = match &views {
                 Some(views) => renderer.sheet_png(&render, &views.split(',').map(str::trim).collect::<Vec<_>>()),
                 None => renderer.png(&render),
             };
+
             write(output, &picture?)?;
         }
+
         "turntable" => write(output, &Renderer::new(&load()?).turntable_png(&render, turn)?)?,
         "info" => {
             let (format, z_up) = kind()?;
             let mut facts = feed(input, Reader::facts_only(format))?.finish_facts()?;
+
             if z_up {
                 facts.size.swap(1, 2);
             }
+
             write("-", describe(&facts, as_json).as_bytes())?;
         }
+
         other => return Err(bad(format!("unknown command '{other}'; see --help"))),
     }
+
     Ok(())
 }
 
@@ -181,20 +211,24 @@ fn number<T: std::str::FromStr>(option: &str, text: &str) -> Result<T, Failure> 
 
 fn describe(facts: &Facts, as_json: bool) -> String {
     let Facts { triangles, size: [x, y, z], area, volume, watertight, unit } = *facts;
+
     if as_json {
         let area = area.map_or("null".into(), |a| a.to_string());
         let volume = volume.map_or("null".into(), |v| v.to_string());
         let unit = unit.map_or("null".into(), |u| format!("\"{u}\""));
+
         return format!(
             "{{\"triangles\":{triangles},\"size\":[{x},{y},{z}],\"area\":{area},\"volume\":{volume},\"watertight\":{watertight},\"unit\":{unit}}}\n"
         );
     }
+
     let power = |p: &str| unit.map_or(String::new(), |u| format!(" {u}{p}"));
     let (length, square) = (power(""), power("²"));
     let why = if area.is_none() { "the rods of its lattice overlap" } else { "it is not watertight" };
     let volume = volume.map_or(format!("unknown, since {why}"), |v| format!("{v:.2}{}", power("³")));
     let area = area.map_or(format!("unknown, since {why}"), |a| format!("{a:.2}{square}"));
     let watertight = if watertight { "yes" } else { "no" };
+
     format!(
         "Triangles   {triangles}\nSize        {x:.2} x {y:.2} x {z:.2}{length}\nArea        {area}\nVolume      {volume}\nWatertight  {watertight}\n"
     )
@@ -202,15 +236,19 @@ fn describe(facts: &Facts, as_json: bool) -> String {
 
 fn feed(path: &str, mut reader: Reader) -> Result<Reader, Failure> {
     let failed = |e| Failure::Io(format!("could not read {path}: {e}"));
+
     let mut file: Box<dyn Read> =
         if path == "-" { Box::new(std::io::stdin()) } else { Box::new(std::fs::File::open(path).map_err(failed)?) };
+
     let mut buffer = vec![0; 1 << 16];
+
     loop {
         match file.read(&mut buffer).map_err(failed)? {
             0 => break,
             n => reader.push(&buffer[..n])?,
         }
     }
+
     Ok(reader)
 }
 
@@ -218,12 +256,14 @@ fn feed(path: &str, mut reader: Reader) -> Result<Reader, Failure> {
 /// many programs write where the image was on the computer that it was made on.
 fn add_images(reader: &mut Reader, mtl: &Path) {
     let folder = mtl.parent().unwrap_or(Path::new(""));
+
     for name in reader.images() {
         let path = name.replace('\\', "/");
         let inside = Path::new(&path).components().all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
         let file = path.rsplit('/').next().unwrap_or("");
         let places = [inside.then_some(path.as_str()), Some(file).filter(|f| !matches!(*f, "" | "." | ".."))];
         let found = places.into_iter().flatten().find_map(|place| std::fs::read(folder.join(place)).ok());
+
         match found {
             None => eprintln!("crabmesh: left out the image '{name}', which is not next to the MTL"),
             Some(data) => {
@@ -238,6 +278,7 @@ fn add_images(reader: &mut Reader, mtl: &Path) {
 fn read(path: &str) -> Result<Vec<u8>, Failure> {
     if path == "-" {
         let mut bytes = Vec::new();
+
         std::io::stdin().read_to_end(&mut bytes).map(|_| bytes)
     } else {
         std::fs::read(path)

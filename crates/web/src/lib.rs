@@ -35,6 +35,7 @@ impl JsModel {
     ) -> Result<JsModel, JsError> {
         let mut reader = JsReader::new(name, mtl, simplify)?;
         reader.push(bytes)?;
+
         reader.finish(z_up)
     }
 
@@ -94,10 +95,13 @@ impl JsModel {
     #[wasm_bindgen(js_name = setLook)]
     pub fn set_look(&mut self, style: &str, color: Option<String>, smooth: bool) -> Result<(), JsError> {
         let mut look = RenderOptions { style: style.parse().map_err(js)?, smooth, ..Default::default() };
+
         if let Some(color) = color {
             look = look.with_color(&color).map_err(js)?;
         }
+
         self.look = look;
+
         Ok(())
     }
 
@@ -105,6 +109,7 @@ impl JsModel {
     #[wasm_bindgen(js_name = toPng)]
     pub fn to_png(&self, width: u32, height: u32, orbit: &str) -> Result<Vec<u8>, JsError> {
         let options = RenderOptions { width, height, ..self.look.clone() }.with_orbit(orbit).map_err(js)?;
+
         self.renderer.png(&options).map_err(js)
     }
 
@@ -112,6 +117,7 @@ impl JsModel {
     #[wasm_bindgen(js_name = toSheet)]
     pub fn to_sheet(&self, width: u32, height: u32, views: &str) -> Result<Vec<u8>, JsError> {
         let options = RenderOptions { width, height, ..self.look.clone() };
+
         self.renderer.sheet_png(&options, &views.split(',').map(str::trim).collect::<Vec<_>>()).map_err(js)
     }
 
@@ -126,6 +132,7 @@ impl JsModel {
         seconds: f32,
     ) -> Result<Vec<u8>, JsError> {
         let options = RenderOptions { width, height, ..self.look.clone() }.with_orbit(orbit).map_err(js)?;
+
         self.renderer.turntable_png(&options, Turntable { frames, seconds }).map_err(js)
     }
 
@@ -133,6 +140,7 @@ impl JsModel {
     #[wasm_bindgen(js_name = toPixels)]
     pub fn to_pixels(&self, width: u32, height: u32, orbit: &str, samples: u32) -> Result<Vec<u8>, JsError> {
         let options = RenderOptions { width, height, supersample: samples, ..self.look.clone() };
+
         self.renderer.rgba(&options.with_orbit(orbit).map_err(js)?).map_err(js)
     }
 }
@@ -154,6 +162,7 @@ impl JsReader {
     pub fn new(name: &str, mtl: Option<Vec<u8>>, simplify: bool) -> Result<JsReader, JsError> {
         let format = Format::from_name(name).map_err(js)?;
         let simplify = level(simplify);
+
         Ok(Self { reader: Reader::new(format, simplify, mtl.as_deref()), format, simplify })
     }
 
@@ -177,10 +186,13 @@ impl JsReader {
     /// Without `z_up`, the format decides: Z is up in 3MF, and Y in others.
     pub fn finish(self, z_up: Option<bool>) -> Result<JsModel, JsError> {
         let mut model = self.reader.finish().map_err(js)?;
+
         if z_up.unwrap_or(self.format.is_z_up()) {
             model.z_up_to_y_up();
         }
+
         model.optimize(self.simplify);
+
         Ok(JsModel::from(model))
     }
 }
