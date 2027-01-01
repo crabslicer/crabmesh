@@ -23,7 +23,7 @@ bun run dev
 ```
 
 `bun run build` puts the finished page in `web/dist`. It is only files, so any web host will do, in any folder. Every
-push to `main` that passes the tests is published to [the demo's page](https://srs.github.io/crabmesh/).
+push to `main` that passes the tests is published to [the demo's page](https://crabslicer.github.io/crabmesh/).
 
 ## Build for WASI
 

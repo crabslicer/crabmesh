@@ -1,17 +1,17 @@
 <div align="center">
-  <a href="https://srs.github.io/crabmesh/">
+  <a href="https://crabslicer.github.io/crabmesh/">
     <img src="docs/logo.svg" alt="" width="180">
   </a>
   <h1>CrabMesh</h1>
   <p><strong>Turns STL, OBJ and 3MF into small GLB files, and takes their picture. In the browser, on servers and on the command line.</strong></p>
 
   <p>
-    <a href="https://github.com/srs/crabmesh/actions/workflows/demo.yml"><img src="https://img.shields.io/github/actions/workflow/status/srs/crabmesh/demo.yml?branch=main&label=tests" alt="Tests"></a>
+    <a href="https://github.com/crabslicer/crabmesh/actions/workflows/demo.yml"><img src="https://img.shields.io/github/actions/workflow/status/crabslicer/crabmesh/demo.yml?branch=main&label=tests" alt="Tests"></a>
     <a href="#licence"><img src="https://img.shields.io/badge/licence-MIT_or_Apache--2.0-e2562c" alt="Licence: MIT or Apache-2.0"></a>
   </p>
 
   <p>
-    <a href="https://srs.github.io/crabmesh/"><strong>Try the demo</strong></a> ·
+    <a href="https://crabslicer.github.io/crabmesh/"><strong>Try the demo</strong></a> ·
     <a href="#features"><strong>Features</strong></a> ·
     <a href="#large-files-little-memory"><strong>Memory</strong></a> ·
     <a href="#where-it-stands"><strong>Status</strong></a> ·
@@ -41,12 +41,12 @@ browser, no graphics card and no C++ code, so it runs wherever Rust or WebAssemb
 
 ## Quickstart
 
-[Open the demo](https://srs.github.io/crabmesh/) and drop in an STL, OBJ or 3MF file.
+[Open the demo](https://crabslicer.github.io/crabmesh/) and drop in an STL, OBJ or 3MF file.
 
 On the command line:
 
 ```bash
-cargo install --git https://github.com/srs/crabmesh crabmesh-cli
+cargo install --git https://github.com/crabslicer/crabmesh crabmesh-cli
 crabmesh convert part.stl part.glb --thumbnail part.png
 crabmesh thumbnail part.glb part.png --orbit '30deg 70deg auto'
 ```
@@ -86,7 +86,7 @@ glTF wants it; for other files, say `--up z` if that is what they use.
 
 `crabmesh --help` lists the rest.
 
-From Rust, after `cargo add --git https://github.com/srs/crabmesh crabmesh`:
+From Rust, after `cargo add --git https://github.com/crabslicer/crabmesh crabmesh`:
 
 ```rust
 use crabmesh::{Format, RenderOptions, Simplify, glb, parse, render_png};
@@ -158,7 +158,7 @@ model.free();
 **Runs**
 
 - As a Rust library, a command, a WASI module and a JavaScript module for browsers.
-- In the [demo](https://srs.github.io/crabmesh/), where you turn the model by dragging, change its look, and save the GLB and pictures.
+- In the [demo](https://crabslicer.github.io/crabmesh/), where you turn the model by dragging, change its look, and save the GLB and pictures.
 - On files from strangers: broken ones give an error, and small ones that unpack to something huge are refused.
 
 ## Large files, little memory
